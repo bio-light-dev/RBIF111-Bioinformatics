@@ -1,0 +1,11 @@
+# Large or re-creatable files (downloaded/rebuilt by HW4-Week-4.Rmd on first run)
+GEOcache/
+GSE11882_Q5_data.rds
+data/mimic_demo/
+
+# R / RStudio
+.Rhistory
+.RData
+.Rproj.user/
+*_cache/
+*_files/

@@ -1,0 +1,1194 @@
+---
+title: "RBIF-111 Week 6 Assignment"
+author: "Coddie Curry"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    theme: flatly
+---
+
+# RBIF-111 Week 6 Homework
+
+The purpose of this homework is to practice resampling approaches and multiple test correction techniques: develop practical knowledge of using permutation for significance assessment and bootstrap for calculation of confidence intervals, and learn how to recognize and address the issues raised by running a large number of statistical tests. Questions 1-6 use the ALL dataset already familiar from previous weeks. Question 7 asks you to apply the same ideas to a dataset you download yourself. All questions must include a plot of the results, an interpretation of the results, and a description of how the code works, for full credit.
+
+## Question 1
+
+Phenotype data in ALL dataset contain “BT” attribute that identifies patients with B- and T-cell disease subtypes. Convert “BT” attribute to a categorical variable with just two levels, “B” and “T” (i.e. ignore the finer-grained subdivision into B1, B2, etc.; R function substring will help to convert “B1” to “B”, for example) – test all genes for significant association with such B/T disease subtype using ANOVA. Plot distribution of p-values and discuss the findings. Draw boxplot for expression levels of the gene most significantly associated with the subtype, stratified by the B/T subtype.
+
+
+```{r Q1, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5, fig.width=8, results='show', cache=FALSE}
+
+
+#### Question 1: B- vs T-cell ALL, ANOVA for every gene ####
+# BiocManager::install(c("ALL", "hgu95av2.db"))
+library(ALL)
+data(ALL)
+
+#### Step 1: Collapse BT (B, B1, B2, ..., T, T1, ...) into two levels ####
+table(ALL$BT)                                   # the finer-grained subtypes
+bt <- factor(substring(as.character(ALL$BT), 1, 1), levels = c("B", "T"))
+table(bt)                                       # just B and T now
+stopifnot(!anyNA(bt))
+
+#### Step 2: Expression matrix (rows = probes, columns = patients) ####
+ex <- exprs(ALL)
+dim(ex)
+stopifnot(ncol(ex) == length(bt))               # one subtype label per patient
+
+#### Step 3: One-way ANOVA for each gene, keep the p-value ####
+gene_anova_p <- function(x) {
+  anova(lm(x ~ bt))["bt", "Pr(>F)"]
+}
+
+# Debug on the first 100 genes before running all of them
+test_p <- apply(ex[1:100, ], 1, gene_anova_p)
+summary(test_p)
+
+# Full run (12,625 probes; takes a little while)
+system.time(pvals <- apply(ex, 1, gene_anova_p))
+summary(pvals)
+
+#### Step 4: Distribution of p-values ####
+n_genes <- length(pvals)
+op <- par(mfrow = c(1, 2))
+hist(pvals, breaks = 50, col = "steelblue", border = "white",
+     main = "ANOVA p-values: B vs T subtype", xlab = "p-value")
+abline(h = n_genes / 50, lty = 2, col = "firebrick")      # flat level expected if no gene mattered
+hist(-log10(pvals), breaks = 50, col = "steelblue", border = "white",
+     main = "Same p-values, -log10 scale", xlab = "-log10(p-value)")
+par(op)
+
+# How many look significant, and how many would we expect by chance alone?
+c(genes_tested      = n_genes,
+  p_below_0.05      = sum(pvals < 0.05),
+  expected_by_chance = round(0.05 * n_genes),
+  bonferroni_0.05   = sum(p.adjust(pvals, "bonferroni") < 0.05),
+  BH_FDR_0.05       = sum(p.adjust(pvals, "BH") < 0.05))
+
+#### Step 5: Most significant gene ####
+top_probe <- names(which.min(pvals))
+top_symbol <- if (requireNamespace("hgu95av2.db", quietly = TRUE)) {
+  AnnotationDbi::mapIds(hgu95av2.db::hgu95av2.db, keys = top_probe,
+                        column = "SYMBOL", keytype = "PROBEID")
+} else NA
+cat("Most significant probe:", top_probe, "| gene:", top_symbol,
+    "| p =", signif(pvals[top_probe], 3), "\n")
+
+# Cross-check: with two groups, ANOVA = equal-variance t-test (same p-value)
+t.test(ex[top_probe, ] ~ bt, var.equal = TRUE)$p.value
+
+#### Step 6: Boxplot of the top gene by B/T subtype ####
+{
+  boxplot(ex[top_probe, ] ~ bt, col = c("lightblue", "salmon"), outline = FALSE,
+          main = paste0("Most significant gene: ", top_symbol, " (", top_probe, ")"),
+          sub  = paste("ANOVA p =", signif(pvals[top_probe], 3)),
+          xlab = "Disease subtype", ylab = "log2 expression")
+  stripchart(ex[top_probe, ] ~ bt, vertical = TRUE, method = "jitter",
+             pch = 19, cex = 0.6, col = "grey30", add = TRUE)
+}
+
+```
+
+#### Question 1: How the code works
+
+1. **Collapsing BT:** `ALL$BT` holds subtypes such as B1, B2 and T3. `substring(..., 1, 1)` keeps only the first letter, giving a factor with two levels, "B" and "T".
+2. **Expression matrix:** `exprs(ALL)` returns the expression matrix, with one row per probe (12,625) and one column per patient (128).
+3. **ANOVA for each gene:** `gene_anova_p()` fits `lm(expression ~ bt)` for one gene and pulls the p-value from `anova()`. `apply(ex, 1, ...)` runs it on every row. The function was first tested on 100 genes.
+4. **P-value distribution:** The histogram's dashed line marks the flat level expected if no gene were related to subtype. The summary compares the number of genes with p < 0.05 against the number expected by chance, and adds Bonferroni and Benjamini-Hochberg (BH) corrected counts.
+5. **Top gene:** `which.min()` selects the smallest p-value, and `hgu95av2.db` converts the probe ID to a gene symbol. A t-test with equal variances confirms the ANOVA p-value.
+6. **Boxplot:** The plot shows the top gene's expression by subtype, with each patient overlaid as a point.
+
+#### Question 1: Interpretation
+
+Collapsing the BT subtypes left **95 B-cell and 33 T-cell** patients. Each of the **12,625 probes** was tested for association with B/T subtype using a one-way ANOVA.
+
+##### P-value distribution
+
+If B/T status had no effect on any gene, the p-values would be spread evenly between 0 and 1, and the histogram would be flat at the dashed line. Instead, it has a very tall spike near 0 above a lower, roughly flat tail.
+
+- **4,387 probes (35%) have p < 0.05**, about 7 times the **631** expected by chance alone.
+- **3,014** remain significant at BH FDR < 0.05.
+- **836** remain significant after the strict Bonferroni correction.
+
+The spike is real signal: B and T cells are different immune lineages with different gene-expression programs, so thousands of genes differ between them. The flat tail comes from genes with no real difference. At p < 0.05 without correction, around 631 of the "hits" would be false positives, so the corrected counts are the ones to trust.
+
+##### Most significant gene
+
+The top probe is **38319_at, CD3D** (p = 1.03 × 10⁻⁶⁶). CD3D encodes part of the CD3 complex of the T-cell receptor, a defining T-cell marker. The boxplot shows how strong the difference is:
+
+- **T-ALL:** median log2 expression about 9.6 (range about 8.1–10.4)
+- **B-ALL:** median about 4.7 (range about 3.8–7.2)
+
+The groups do not overlap at all: even the highest B-cell sample (about 7.2) is below the lowest T-cell sample (about 8.1). The difference in medians is about 4.9 log2 units, roughly 30-fold higher expression in T-ALL. That is why the p-value is so extreme: a single gene almost perfectly separates the two subtypes.
+
+This is a good sanity check, because the analysis has recovered well-known biology. An equal-variance t-test gives the identical p-value, which confirms that with two groups a one-way ANOVA is the same test as a t-test (F = t²).
+
+
+
+
+## Question 2
+
+Test whether there is significant association between “BT” disease subtype in the two-level categorical form (with just B and T levels) and gender of the subjects using contingency tables (Week 5 material).
+
+
+```{r Q2, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5, fig.width=8, results='show', cache=FALSE}
+
+
+#### Question 2: B/T subtype vs sex, contingency table ####
+
+#### Step 1: Sex variable (check for missing values) ####
+table(ALL$sex, useNA = "ifany")
+
+keep  <- !is.na(ALL$sex)                       # drop patients with no recorded sex
+bt2   <- droplevels(bt[keep])                  # bt from Question 1
+sex2  <- droplevels(factor(ALL$sex[keep]))
+cat("Patients excluded (sex missing):", sum(!keep), "| patients used:", sum(keep), "\n")
+
+# H0: subtype (B/T) and sex are independent
+# H1: subtype and sex are associated, alpha = 0.05
+
+#### Step 2: Contingency table ####
+tab <- table(Subtype = bt2, Sex = sex2)
+addmargins(tab)                                # counts with row/column totals
+round(prop.table(tab, margin = 1), 3)          # sex proportions within B and within T
+
+#### Step 3: Check the chi-square assumption (all expected counts >= 5) ####
+chi <- chisq.test(tab)
+round(chi$expected, 2)
+all(chi$expected >= 5)
+
+#### Step 4: Tests ####
+chi                                            # Pearson chi-square (Yates continuity correction, 2x2)
+chisq.test(tab, correct = FALSE)               # without the correction, for comparison
+fish <- fisher.test(tab)                       # exact test, no large-sample assumption
+fish
+
+#### Step 5: Plot ####
+{
+  op <- par(mfrow = c(1, 2))
+  # Stacked proportions: % female / male within each subtype
+  barplot(t(prop.table(tab, margin = 1)), col = c("#E8684C", "#4C9BE8"),
+          ylab = "Proportion of patients", xlab = "Disease subtype",
+          main = "Sex within each subtype", legend.text = TRUE,
+          args.legend = list(x = "topright", bty = "n", cex = 0.8, inset = c(0, 0)))
+  # Mosaic plot: box areas are proportional to the counts
+  mosaicplot(tab, color = c("#E8684C", "#4C9BE8"), shade = FALSE,
+             main = sprintf("Fisher p = %.3f", fish$p.value))
+  par(op)
+}
+
+```
+
+#### Question 2: Interpretation
+
+**H₀:** B/T disease subtype and sex are independent (not associated).
+**H₁:** Subtype and sex are associated (α = 0.05).
+
+Three patients with no recorded sex were excluded, leaving **125 patients**.
+
+|           | Female | Male | Total |
+|-----------|--------|------|-------|
+| B-cell    | 34     | 59   | 93    |
+| T-cell    | 8      | 24   | 32    |
+| **Total** | 42     | 83   | 125   |
+
+About **37% of B-ALL** patients and **25% of T-ALL** patients were female. Both subtypes are mostly male, and T-ALL slightly more so.
+
+##### Assumption check
+
+All expected counts were at least 5 (the smallest is about 10.8, for female T-ALL), so the chi-square approximation is valid. Fisher's exact test was also run because it makes no large-sample assumption.
+
+##### Results
+
+- **Chi-square test (Yates-corrected):** χ² = 0.955, df = 1, p = **0.329** (without the correction: χ² = 1.426, p = 0.232)
+- **Fisher's exact test:** p = **0.282**, odds ratio = **1.72** (95% CI 0.66–4.94)
+
+The odds ratio means the odds of a patient being female are about 1.7 times higher in B-ALL than in T-ALL, but the confidence interval is wide and includes 1.
+
+**Fail to reject H₀.** There is no significant association between disease subtype and sex in this dataset. All three tests agree.
+
+##### Discussion
+
+The plots show a small difference: T-ALL has a lower share of females than B-ALL. A difference this size could easily arise by chance, especially with only 32 T-ALL patients (8 female). A non-significant result does not prove that sex and subtype are unrelated. It only means this sample does not provide evidence of an association, and a larger cohort would be needed to detect a modest effect. T-ALL is often reported to be more common in males, which fits the direction seen here, but this dataset cannot confirm it.
+
+
+
+## Question 3
+
+Using BT attribute in phenotype data in ALL dataset (use the two-level form, B and T) compare mean ages of the patients with B- and T-cell disease using t-test. Then estimate significance of difference between means using permutation approach. Additionally, obtain two confidence intervals on the difference between mean ages of patients with these two types of disease using bootstrap – one using stratified and the other using non-stratified approach. Compare the results and describe your conclusions in writing.
+
+
+```{r Q3, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5, fig.width=8, results='show', cache=FALSE}
+
+
+#### Question 3: mean age, B vs T: t-test, permutation, bootstrap ####
+set.seed(333)
+
+#### Step 1: Age data (drop missing ages) ####
+summary(ALL$age)                               # check for NAs
+keep3 <- !is.na(ALL$age)
+age3  <- ALL$age[keep3]
+bt3   <- droplevels(bt[keep3])                 # bt from Question 1
+cat("Patients excluded (age missing):", sum(!keep3), "| patients used:", length(age3), "\n")
+table(bt3)
+tapply(age3, bt3, summary)
+
+age.B <- age3[bt3 == "B"]
+age.T <- age3[bt3 == "T"]
+obs.diff <- mean(age.B) - mean(age.T)          # observed difference (B - T)
+cat("Mean age B =", round(mean(age.B), 2), "| T =", round(mean(age.T), 2),
+    "| difference (B - T) =", round(obs.diff, 2), "years\n")
+
+# H0: mean age is the same in B-ALL and T-ALL patients
+# H1: mean ages differ (two-sided), alpha = 0.05
+
+#### Step 2: t-test (Welch, does not assume equal variances) ####
+tt <- t.test(age.B, age.T)
+tt
+
+#### Step 3: Permutation test ####
+# If H0 is true, the B/T labels are interchangeable: shuffle them, recompute the difference
+n.perm <- 10000
+perm.diff <- replicate(n.perm, {
+  lab <- sample(bt3)                           # shuffled labels, same group sizes
+  mean(age3[lab == "B"]) - mean(age3[lab == "T"])
+})
+# Two-sided p-value: share of shuffles at least as extreme as the observed difference
+# (+1 in numerator and denominator counts the observed labelling as one permutation)
+perm.p <- (sum(abs(perm.diff) >= abs(obs.diff)) + 1) / (n.perm + 1)
+cat("Permutation p-value:", signif(perm.p, 3), "\n")
+
+#### Step 4: Bootstrap confidence intervals for the difference ####
+n.boot <- 10000
+
+# (a) Non-stratified: resample all patients together, ignoring group;
+#     the number of B and T patients changes from one resample to the next
+boot.nonstrat <- replicate(n.boot, {
+  idx <- sample(seq_along(age3), replace = TRUE)
+  a <- age3[idx]; g <- bt3[idx]
+  mean(a[g == "B"]) - mean(a[g == "T"])
+})
+
+# (b) Stratified: resample WITHIN each group, so group sizes stay fixed
+boot.strat <- replicate(n.boot, {
+  mean(sample(age.B, replace = TRUE)) - mean(sample(age.T, replace = TRUE))
+})
+
+# 95% percentile intervals
+ci.nonstrat <- quantile(boot.nonstrat, c(0.025, 0.975))
+ci.strat    <- quantile(boot.strat,    c(0.025, 0.975))
+
+#### Step 5: Compare all results ####
+comparison <- data.frame(
+  Method   = c("Welch t-test", "Permutation test",
+               "Bootstrap, non-stratified", "Bootstrap, stratified"),
+  CI_lower = round(c(tt$conf.int[1], NA, ci.nonstrat[1], ci.strat[1]), 2),
+  CI_upper = round(c(tt$conf.int[2], NA, ci.nonstrat[2], ci.strat[2]), 2),
+  CI_width = round(c(diff(tt$conf.int), NA, diff(ci.nonstrat), diff(ci.strat)), 2),
+  SE       = round(c(tt$stderr, sd(perm.diff), sd(boot.nonstrat), sd(boot.strat)), 3),
+  p_value  = signif(c(tt$p.value, perm.p, NA, NA), 3))
+knitr::kable(comparison, caption = "Difference in mean age, B - T (years)")
+
+#### Step 6: Plots ####
+{
+  op <- par(mfrow = c(2, 2), mar = c(4, 4, 3, 1))
+
+  # (i) ages by subtype
+  boxplot(age3 ~ bt3, col = c("lightblue", "salmon"), outline = FALSE,
+          main = "Age by disease subtype", xlab = "Subtype", ylab = "Age (years)")
+  stripchart(age3 ~ bt3, vertical = TRUE, method = "jitter",
+             pch = 19, cex = 0.6, col = "grey30", add = TRUE)
+  points(1:2, c(mean(age.B), mean(age.T)), pch = 23, bg = "white", cex = 1.5)  # means
+
+  # (ii) permutation null distribution
+  hist(perm.diff, breaks = 50, col = "grey80", border = "white",
+       xlim = range(c(perm.diff, obs.diff)),
+       main = sprintf("Permutation null (p = %.3g)", perm.p),
+       xlab = "Difference in means under H0 (B - T)")
+  abline(v = c(obs.diff, -obs.diff), col = "firebrick", lwd = 2, lty = c(1, 2))
+
+  # (iii) non-stratified bootstrap
+  hist(boot.nonstrat, breaks = 50, col = "lightblue", border = "white",
+       main = "Bootstrap, non-stratified", xlab = "Difference in means (B - T)")
+  abline(v = ci.nonstrat, col = "steelblue4", lwd = 2, lty = 2)
+  abline(v = obs.diff, col = "firebrick", lwd = 2)
+  abline(v = 0, lty = 3)
+
+  # (iv) stratified bootstrap
+  hist(boot.strat, breaks = 50, col = "salmon", border = "white",
+       main = "Bootstrap, stratified", xlab = "Difference in means (B - T)")
+  abline(v = ci.strat, col = "darkred", lwd = 2, lty = 2)
+  abline(v = obs.diff, col = "firebrick", lwd = 2)
+  abline(v = 0, lty = 3)
+
+  par(op)
+}
+
+# (v) all three 95% CIs side by side
+{
+  op <- par(mar = c(4, 9, 3, 1))                       # wider left margin
+  cis <- rbind("t-test"           = tt$conf.int,
+               "Boot: non-strat." = ci.nonstrat,
+               "Boot: stratified" = ci.strat)
+  plot(range(c(cis, 0)), c(0.5, 3.5), type = "n", yaxt = "n", ylab = "",
+       xlab = "Difference in mean age, B - T (years)", main = "95% confidence intervals")
+  axis(2, at = 1:3, labels = rownames(cis), las = 1, cex.axis = 0.8)
+  segments(cis[, 1], 1:3, cis[, 2], 1:3, lwd = 3, col = c("black", "steelblue", "firebrick"))
+  points(rep(obs.diff, 3), 1:3, pch = 19)
+  abline(v = 0, lty = 3)
+  par(op)                                              # restore the old margins
+}
+
+```
+
+#### Question 3: Interpretation
+
+**H₀:** Mean age is the same in B-ALL and T-ALL patients.
+**H₁:** Mean ages differ (two-sided), α = 0.05.
+
+Five patients with a missing age were excluded, leaving **123 patients (B = 91, T = 32)**. Mean age was **33.25 years in B-ALL** and **29.88 years in T-ALL**, a difference (B − T) of **3.38 years**. Median ages were almost identical (29 vs 29.5), but B-ALL patients covered a wider range (5–58 vs 14–52 years).
+
+##### Results
+
+| Method | 95% CI (B − T, years) | CI width | SE | p-value |
+|---|---|---|---|---|
+| Welch t-test | −1.51 to 8.27 | 9.78 | 2.45 | 0.173 |
+| Permutation test (10,000 shuffles) | (none) | (none) | 2.85 | 0.240 |
+| Bootstrap, non-stratified | −1.43 to 8.11 | 9.54 | 2.46 | (none) |
+| Bootstrap, stratified | −1.32 to 8.14 | 9.47 | 2.43 | (none) |
+
+**Fail to reject H₀.** Every method gives the same answer: B-ALL patients are on average about 3.4 years older, but the difference is not statistically significant. Both p-values are well above 0.05, and all three 95% confidence intervals include 0.
+
+##### Comparing the methods
+
+- **t-test vs permutation:** Both tests reject nothing, but the permutation p-value (0.240) is higher than the Welch t-test's (0.173). The reason is in their standard errors: the spread of the permutation null distribution (2.85) is wider than the Welch SE (2.45). Shuffling the labels assumes the two groups are fully interchangeable under H₀, including having the same variance. That makes it behave like a pooled-variance (Student's) t-test. Here the larger group (B, n = 91) is also the more variable one, and pooling under unequal group sizes inflates the standard error. Welch's test estimates each group's variance separately, so it gives a smaller SE and p-value. The difference changes nothing about the conclusion, but it shows that the permutation test is not assumption-free: it assumes exchangeability.
+- **Bootstrap vs t-test:** The bootstrap intervals are very close to the Welch interval, with almost identical standard errors (2.43–2.46 vs 2.45). The bootstrap resamples each patient's actual data, with no assumed distribution, so this agreement confirms that the t-test's normal approximation works well here, as the Central Limit Theorem from Week 4 predicts for groups of this size. The bootstrap intervals are slightly narrower, a known tendency of percentile intervals.
+- **Stratified vs non-stratified:** The two bootstrap intervals are nearly identical. The stratified one is slightly narrower (width 9.47 vs 9.54). Stratified resampling keeps the group sizes fixed at 91 and 32, matching how the data were collected. Non-stratified resampling lets the group sizes vary in each resample (the T group could come out as 25 or 40 patients), which adds a little extra variability. With groups this large the effect is small. The stratified approach is the better match for this design, because the comparison is between two fixed groups.
+
+##### Conclusion
+
+There is no evidence that age differs between B-ALL and T-ALL patients in this dataset. All four methods agree, two assumption-based (t-test) and two resampling-based (permutation, bootstrap), so the conclusion does not depend on the method. The confidence intervals are wide, from about 1.5 years younger to about 8 years older for B-ALL, so a modest real age difference cannot be ruled out; this sample just cannot detect it. The similar medians suggest the small difference in means comes mostly from a few younger children and older adults in the B group, rather than a shift in the typical patient's age.
+
+## Question 4
+
+For each gene, run a t-test comparing mean expression levels (a) between males and females, and (b) between patients with B- and T-cell disease (using the two-level BT variable from Question 1); then (c) fit the linear model of gene expression against patient age used in Questions 5 and 6, but this time across all genes, and take the ANOVA p-value for the age term. For each of these three sets of p-values, calculate FDR and compare it with the results of Bonferroni correction. Describe your findings in plain English, and discuss whether the three comparisons differ in how many genes survive each correction method, and, if so, what that difference tells you about the underlying biology or about the strength of each association.
+
+```{r Q4, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5, fig.width=8, results='show', cache=FALSE}
+
+
+#### Question 4: three genome-wide tests, FDR vs Bonferroni ####
+library(hgu95av2.db)
+
+#### Step 1: Patients usable for each comparison ####
+keep.sex <- !is.na(ALL$sex)
+keep.age <- !is.na(ALL$age)
+sex4 <- droplevels(factor(ALL$sex[keep.sex]))
+age4 <- ALL$age[keep.age]
+c(sex_comparison = sum(keep.sex), BT_comparison = length(bt), age_comparison = sum(keep.age))
+
+#### Step 2: One p-value per gene for each comparison ####
+# (a) males vs females: Welch t-test
+p.sex <- apply(ex[, keep.sex], 1, function(x) t.test(x ~ sex4)$p.value)
+
+# (b) B vs T: Welch t-test (bt from Question 1)
+p.bt  <- apply(ex, 1, function(x) t.test(x ~ bt)$p.value)
+
+# (c) expression ~ age: ANOVA p-value for the age term
+p.age <- apply(ex[, keep.age], 1, function(x) anova(lm(x ~ age4))["age4", "Pr(>F)"])
+
+pvals.list <- list(Sex = p.sex, BT = p.bt, Age = p.age)
+
+#### Step 3: Multiple-testing corrections ####
+alpha <- 0.05
+summary.tbl <- do.call(rbind, lapply(names(pvals.list), function(nm) {
+  p <- pvals.list[[nm]]
+  data.frame(Comparison          = nm,
+             Genes_tested        = length(p),
+             Raw_p_below_0.05    = sum(p < alpha),
+             Expected_by_chance  = round(alpha * length(p)),
+             BH_FDR_below_0.05   = sum(p.adjust(p, "BH") < alpha),
+             Bonferroni_below_0.05 = sum(p.adjust(p, "bonferroni") < alpha),
+             Smallest_p          = signif(min(p), 3))
+}))
+knitr::kable(summary.tbl, caption = "Genes significant at 0.05 before and after correction")
+
+#### Step 4: Top 5 genes in each comparison ####
+top5 <- do.call(rbind, lapply(names(pvals.list), function(nm) {
+  p   <- pvals.list[[nm]]
+  idx <- order(p)[1:5]
+  data.frame(Comparison = nm,
+             Probe      = names(p)[idx],
+             SYMBOL     = AnnotationDbi::mapIds(hgu95av2.db, keys = names(p)[idx],
+                                                column = "SYMBOL", keytype = "PROBEID"),
+             p_value    = signif(p[idx], 3),
+             BH_FDR     = signif(p.adjust(p, "BH")[idx], 3),
+             Bonferroni = signif(p.adjust(p, "bonferroni")[idx], 3),
+             row.names  = NULL)
+}))
+knitr::kable(top5, caption = "Five most significant genes per comparison")
+
+#### Step 5: Plots ####
+cols <- c(Sex = "#E8684C", BT = "#4C9BE8", Age = "darkgreen")
+
+# (i) p-value histograms
+{
+  op <- par(mfrow = c(1, 3), mar = c(4, 4, 3, 1))
+  for (nm in names(pvals.list)) {
+    hist(pvals.list[[nm]], breaks = 50, col = cols[nm], border = "white",
+         main = paste("p-values:", nm), xlab = "p-value")
+    abline(h = length(pvals.list[[nm]]) / 50, lty = 2)   # flat level expected under H0
+  }
+  par(op)
+}
+
+# (ii) number of genes declared significant at each threshold, raw vs BH vs Bonferroni
+{
+  op <- par(mfrow = c(1, 3), mar = c(4, 4, 3, 1))
+  thr <- 10^seq(-6, log10(0.2), length.out = 100)
+  for (nm in names(pvals.list)) {
+    p  <- pvals.list[[nm]]
+    nr <- sapply(thr, function(a) sum(p < a))
+    nb <- sapply(thr, function(a) sum(p.adjust(p, "BH") < a))
+    nf <- sapply(thr, function(a) sum(p.adjust(p, "bonferroni") < a))
+    plot(thr, nr + 1, log = "xy", type = "l", lwd = 2, col = "grey50",
+         ylim = c(1, length(p)), main = paste("Genes called:", nm),
+         xlab = "Significance threshold", ylab = "Number of genes + 1 (log)")
+    lines(thr, nb + 1, lwd = 2, col = cols[nm])
+    lines(thr, nf + 1, lwd = 2, col = cols[nm], lty = 2)
+    lines(thr, thr * length(p) + 1, lty = 3)              # expected false positives (raw)
+    abline(v = 0.05, col = "grey70")
+    legend("topleft", bty = "n", cex = 0.75, lwd = 2,
+           col = c("grey50", cols[nm], cols[nm], "black"), lty = c(1, 1, 2, 3),
+           legend = c("Raw p", "BH FDR", "Bonferroni", "Expected by chance"))
+  }
+  par(op)
+}
+
+# (iii) bar chart of the summary table
+{
+  counts <- t(as.matrix(summary.tbl[, c("Raw_p_below_0.05", "BH_FDR_below_0.05",
+                                        "Bonferroni_below_0.05")]))
+  colnames(counts) <- summary.tbl$Comparison
+  bp <- barplot(counts, beside = TRUE, col = c("grey70", "steelblue", "firebrick"),
+                ylim = c(0, max(counts) * 1.15), ylab = "Number of genes at 0.05",
+                main = "Genes significant before and after correction")
+  text(bp, counts, labels = counts, pos = 3, cex = 0.8)
+  abline(h = 0.05 * nrow(ex), lty = 2)                    # ~631 expected by chance
+  legend("topright", bty = "n", fill = c("grey70", "steelblue", "firebrick"),
+         legend = c("Raw p < 0.05", "BH FDR < 0.05", "Bonferroni < 0.05"))
+}
+
+```
+
+#### Question 4: Interpretation
+
+Each comparison tested all **12,625 probes**. With no real effects at all, about **631** (5%) would have p < 0.05 by chance alone (dashed line in the bar chart).
+
+| Comparison | Raw p < 0.05 | BH FDR < 0.05 | Bonferroni < 0.05 |
+|---|---|---|---|
+| Sex (male vs female) | 384 | 12 | 11 |
+| B vs T subtype | 4,462 | 3,099 | 814 |
+| Age (linear model) | 999 | 0 | 0 |
+
+The three comparisons differ sharply, and each pattern says something different about the biology.
+
+##### B vs T subtype: strong, widespread signal
+
+B/T subtype gives by far the most significant genes: 4,462 at raw p < 0.05 (seven times the chance level), **3,099 after FDR** and **814 even after Bonferroni**. Hundreds of genes have p-values so small that they pass the strictest correction. This fits the biology: B and T cells are separate immune lineages with different gene-expression programs, so a large part of the genome differs between them. (The counts differ slightly from Question 1 because Welch's t-test is used here instead of the equal-variance ANOVA.)
+
+This is also the comparison where the two corrections disagree most: FDR keeps almost four times as many genes as Bonferroni (3,099 vs 814). Bonferroni guards against even a single false positive, so with thousands of true effects it throws away many real ones. FDR accepts that about 5% of the called genes may be false positives (about 155 of 3,099), in exchange for finding many more true ones. When many genes truly differ, FDR is the more useful choice.
+
+##### Sex: a few very strong genes, nothing else
+
+Only 384 genes have p < 0.05, *fewer* than the 631 expected by chance, so for almost all genes sex makes no difference to expression. Yet **12 genes survive FDR and 11 survive Bonferroni**, so a small group of genes shows a very strong difference. The top five are **KDM5D, DDX3Y, RPS4Y1, UTY and USP9Y**, with p-values so small that R prints them as 0 (below about 10⁻¹⁶). All five are on the **Y chromosome**, so they are expressed only in males. Their differences are essentially on/off, so they are detected with overwhelming confidence. Apart from these sex-chromosome genes, sex does not change expression in leukemia cells.
+
+Here FDR and Bonferroni agree almost exactly (12 vs 11). When the true effects are few and extremely strong, both methods find the same genes. Their choice matters only when there are many moderate effects.
+
+##### Age: weak, diffuse signal that does not survive correction
+
+Age gives 999 genes at raw p < 0.05, somewhat more than the 631 expected by chance, so there may be some genuine association with age. But **no gene survives either correction**. The strongest is **STOM** (40419_at, raw p = 4.2 × 10⁻⁶), which only just misses: its BH and Bonferroni values are both 0.054. (This is the "highly significant" gene examined in Questions 5 and 6.) No single gene's association with age is strong enough to stand out among 12,625 tests. The extra ~370 genes are better seen as a weak, spread-out signal than as specific age-related genes. It may also partly reflect other patient differences that vary with age, such as the mix of children and adults in the study, rather than age itself.
+
+##### What the comparison shows
+
+Raw p-value counts alone would be misleading: at p < 0.05, age (999 genes) would look more important than sex (384). After correction the order reverses, with sex keeping 11–12 genes and age none. Correction separates a **few very strong effects** (sex), **many strong effects** (B/T) and **many weak effects that cannot be told apart from noise** (age). The number of genes surviving correction reflects both how many genes are truly affected and how large their effects are. The gap between FDR and Bonferroni is largest when there are many true effects (B/T) and smallest when there are only a few strong ones (sex).
+
+
+## Question 5
+
+Compare results of significance of gene expression and patient age relationship as assessed by ANOVA on linear model fit (same as we did before) and by permutation approach. Do not analyze all genes. Use the following three genes for this exercise: 40419_at, 445_at and 33925_at – for high, medium and not significant relationships between age and gene expression. For permutation based significance assessment obtain distributions both of: a) regression coefficient for slope of the fit (as returned by coef) and b) variance explained by it (as returned by anova in “Sum Sq” attribute). Derive resampling-based p-values for both these statistics by comparing their values from original fit with their distributions simulated under the null hypothesis of no association between gene expression level and age (this is the null we implement by permuting ages and/or gene expressions!). Describe results in writing and present them in the form of histograms of simulated distributions.
+
+```{r Q5, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5, fig.width=8, results='show', cache=FALSE}
+
+
+#### Question 5: ANOVA vs permutation p-values for expression ~ age ####
+set.seed(555)
+
+list.res    <- list()                          # all results, one element per gene
+p.val.tbl   <- NULL                            # final results table
+three.genes <- c("40419_at", "445_at", "33925_at")
+
+x.age <- ALL$age                               # age metadata for the ALL dataset
+keep5 <- !is.na(x.age)                         # drop patients with missing age
+x.age <- x.age[keep5]
+
+for (g in three.genes) {                       # for each of the genes we were asked to study:
+  list.res[[g]] <- list()                      # initialize list of results for gene g
+  x.exprs <- exprs(ALL)[g, keep5]              # expression levels of gene g
+
+  lm.ori     <- lm(x.exprs ~ x.age)            # fit expression levels of g against ages
+  ori.slope  <- coef(lm.ori)["x.age"]          # slope of the fitted line
+  ori.anova  <- anova(lm.ori)
+  ori.sum.sq <- ori.anova["x.age", "Sum Sq"]   # explained sum of squares
+  ori.p      <- ori.anova["x.age", "Pr(>F)"]   # ANOVA p-value
+
+  n.sim <- 1000                                # now run 1000 brute force resamplings:
+  slope.sim  <- numeric()
+  sum.sq.sim <- numeric()
+  for (i.sim in 1:n.sim) {
+    # shuffle expression levels: breaks any link with age (the null hypothesis)
+    x.exprs.sim <- sample(x.exprs)
+    lm.sim <- lm(x.exprs.sim ~ x.age)
+    slope.sim[i.sim]  <- coef(lm.sim)["x.age"]
+    sum.sq.sim[i.sim] <- anova(lm.sim)["x.age", "Sum Sq"]
+  }
+
+  # Brute-force p-values (+1 counts the original data as one of the possible orderings)
+  # slope: two-sided (a slope far from 0 in either direction is extreme)
+  p.slope  <- (sum(abs(slope.sim) >= abs(ori.slope)) + 1) / (n.sim + 1)
+  # sum of squares: one-sided (it is never negative; only LARGE values are extreme)
+  p.sum.sq <- (sum(sum.sq.sim >= ori.sum.sq) + 1) / (n.sim + 1)
+
+  # Save the data generated into list.res for gene g
+  list.res[[g]] <- list(x.exprs = x.exprs, lm.ori = lm.ori,
+                        ori.slope = ori.slope, ori.sum.sq = ori.sum.sq,
+                        slope.sim = slope.sim, sum.sq.sim = sum.sq.sim)
+
+  # Append the results for gene g to the results table
+  p.val.tbl <- rbind(p.val.tbl, data.frame(
+    gene          = g,
+    SYMBOL        = AnnotationDbi::mapIds(hgu95av2.db::hgu95av2.db, keys = g,
+                                          column = "SYMBOL", keytype = "PROBEID"),
+    slope         = signif(ori.slope, 3),
+    sum.sq        = signif(ori.sum.sq, 3),
+    R2            = round(summary(lm.ori)$r.squared, 3),
+    p.anova       = signif(ori.p, 3),
+    p.perm.slope  = signif(p.slope, 3),
+    p.perm.sum.sq = signif(p.sum.sq, 3),
+    row.names = NULL))
+}
+
+cat("Smallest possible permutation p-value with", n.sim, "resamplings:",
+    signif(1 / (n.sim + 1), 3), "\n")
+knitr::kable(p.val.tbl, caption = "ANOVA vs permutation p-values: expression ~ age")
+
+#### Plots ####
+# (i) the data: expression vs age with fitted line
+{
+  op <- par(mfrow = c(1, 3), mar = c(4, 4, 3, 1))
+  for (g in three.genes) {
+    r <- list.res[[g]]
+    plot(x.age, r$x.exprs, pch = 19, col = "grey40",
+         main = paste0(g, " (ANOVA p = ", signif(p.val.tbl$p.anova[p.val.tbl$gene == g], 3), ")"),
+         xlab = "Age (years)", ylab = "log2 expression")
+    abline(r$lm.ori, col = "firebrick", lwd = 2)
+  }
+  par(op)
+}
+
+# (ii) simulated null distributions: slopes (top row), sums of squares (bottom row)
+{
+  op <- par(mfrow = c(2, 3), mar = c(4, 4, 3, 1))
+  for (g in three.genes) {
+    r <- list.res[[g]]
+    hist(r$slope.sim, breaks = 40, col = "lightblue", border = "white",
+         xlim = range(c(r$slope.sim, r$ori.slope, -r$ori.slope)),
+         main = paste0(g, ": slope (p = ", p.val.tbl$p.perm.slope[p.val.tbl$gene == g], ")"),
+         xlab = "Slope under H0")
+    abline(v = r$ori.slope, col = "firebrick", lwd = 2)          # observed
+    abline(v = -r$ori.slope, col = "firebrick", lwd = 2, lty = 2) # mirror (two-sided)
+  }
+  for (g in three.genes) {
+    r <- list.res[[g]]
+    hist(r$sum.sq.sim, breaks = 40, col = "salmon", border = "white",
+         xlim = range(c(0, r$sum.sq.sim, r$ori.sum.sq)),
+         main = paste0(g, ": Sum Sq (p = ", p.val.tbl$p.perm.sum.sq[p.val.tbl$gene == g], ")"),
+         xlab = "Explained sum of squares under H0")
+    abline(v = r$ori.sum.sq, col = "firebrick", lwd = 2)
+  }
+  par(op)
+}
+
+```
+
+#### Question 5: Interpretation
+
+**H₀:** Gene expression is not associated with age (true slope = 0).
+**H₁:** Expression is associated with age.
+
+| Gene | Slope (log2 units / year) | Sum Sq | R² | ANOVA p | Permutation p (slope) | Permutation p (Sum Sq) |
+|---|---|---|---|---|---|---|
+| 40419_at (STOM) | +0.0251 | 14.60 | 0.161 | 4.20 × 10⁻⁶ | 0.000999 | 0.000999 |
+| 445_at (NKX3-1) | −0.0039 | 0.358 | 0.080 | 1.56 × 10⁻³ | 0.002 | 0.002 |
+| 33925_at (NRGN) | +0.0028 | 0.180 | 0.005 | 0.422 | 0.409 | 0.409 |
+
+##### Results by gene
+
+- **40419_at, STOM (strong):** Expression rises with age (about 0.25 log2 units per decade), and age explains 16% of its variation (R² = 0.161). The observed slope and Sum Sq lie far outside their simulated null distributions: no shuffled dataset came close. The permutation p-value is the smallest possible with 1,000 resamplings (1/1001 ≈ 0.001), so the true p-value is smaller still; the ANOVA p-value (4.2 × 10⁻⁶) shows how much smaller. **Reject H₀.**
+- **445_at, NKX3-1 (moderate):** Expression falls slightly with age (R² = 0.080). The observed slope is at the far left edge of the null distribution, and only 1 of 1,000 shuffles gave a slope as extreme (in either direction) or a Sum Sq as large. Permutation p = 0.002. **Reject H₀.**
+- **33925_at, NRGN (not significant):** Age explains almost none of its variation (R² = 0.005). The observed slope and Sum Sq sit well inside their null distributions. About 41% of shuffled datasets produced an association at least this strong by chance alone. Permutation p = 0.409. **Fail to reject H₀.**
+
+##### Comparing ANOVA and permutation
+
+The two approaches rank the genes the same way and reach the same conclusion for each (strong, moderate, none). For 445_at (0.002 vs 0.0016) and 33925_at (0.409 vs 0.422) the permutation p-values are close to the ANOVA p-values, which shows that the ANOVA's normality assumptions are reasonable for these genes. For 40419_at the two differ only because 1,000 permutations cannot measure a p-value below 0.001. Showing a p-value of 10⁻⁶ by permutation would take millions of resamplings, so for very strong effects the ANOVA p-value is more informative, while the permutation test confirms that it is significant without relying on any distributional assumption.
+
+These p-values are for single genes tested on their own. Question 4 showed that STOM is the most age-associated of all 12,625 ALL genes, yet it does not survive correction for testing all of them (BH and Bonferroni p = 0.054). "Highly significant" here therefore means significant when this one gene is chosen in advance, not when it is found by a genome-wide search.
+
+##### Slope vs Sum Sq
+
+For each gene, the slope-based and Sum-Sq-based p-values are **identical**. This is expected. In a simple linear regression, the variance explained by age is Sum Sq = slope² × Σ(ageᵢ − mean age)². Permuting expression never changes the ages, so the second term is the same in every resampling. A larger |slope| therefore always gives a larger Sum Sq, and the two statistics rank every permuted dataset identically. The two-sided test on the slope and the one-sided test on Sum Sq are the same test. The histograms show the difference in form: the slope's null distribution is symmetric around 0, since a shuffled dataset is equally likely to give a positive or negative slope, while Sum Sq is never negative and is piled up near 0 with a long right tail. That is why only large Sum Sq values count as extreme.
+
+
+
+## Question 6
+
+For the same three genes as above derive confidence intervals (CIs) for the same two quantities: 1) for the regression coefficient for slope of the gene expression vs age fit and 2) for the variance explained by it using bootstrap.
+
+Obtain two bootstrapped CIs for each statistics: one based on normal approximation and one percentile-based.
+
+For the slope of the regression compare bootstrap-based CIs with the ones calculated by confint on the linear model fit.
+
+Present results in the form of numerical values of CIs and histograms of bootstrapped distributions of the two statistics under study (Hint: look at $t element of the bootstrap object returned by boot()).
+
+Describe consistency between CIs calculated under the assumption of normality and using percentiles of the empirical distribution of the test statistics (as generated by boot()).
+
+Describe how this agreement between these two values depends on the strength of the relationship between patient age and gene expression level.
+
+```{r Q6, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5, fig.width=8, results='show', cache=FALSE}
+
+
+#### Question 6: bootstrap CIs for slope and explained Sum Sq ####
+library(boot)
+set.seed(666)
+
+attr <- c("slope", "sum.sq")      # the attributes of the fit we will pull out
+
+# Statistic function for boot(): refit on the resampled rows, return TWO values
+boot.lm.fit <- function(df.tmp, idx) {
+  fit <- lm(expr ~ age, data = df.tmp[idx, ])
+  c(slope  = unname(coef(fit)["age"]),
+    sum.sq = anova(fit)["age", "Sum Sq"])
+}
+
+# Tables of results
+ci.res     <- NULL                # bootstrap CIs (one row per gene x statistic)
+t.res      <- list()              # all 1000 bootstrapped values, for plotting
+ci.confint <- NULL                # confint() CI of the slope on the original fit
+
+x.age <- ALL$age
+keep6 <- !is.na(x.age)
+
+for (g in three.genes) {          # for each gene g we were asked to examine:
+
+  x.df <- data.frame(expr = exprs(ALL)[g, keep6], age = x.age[keep6])
+
+  # CI from the linear model on the original data
+  lm.ori <- lm(expr ~ age, data = x.df)
+  ci.tmp <- confint(lm.ori, "age", level = 0.95)
+  ci.confint <- rbind(ci.confint, data.frame(gene = g, slope = coef(lm.ori)["age"],
+                                             lower = ci.tmp[1, 1], upper = ci.tmp[1, 2],
+                                             row.names = NULL))
+
+  # Bootstrap: resample patients (rows) with replacement, 1000 times
+  boot.res <- boot(x.df, boot.lm.fit, R = 1000)
+  t.res[[g]] <- list(t0 = boot.res$t0, t = boot.res$t)   # $t = 1000 x 2 matrix
+
+  for (i in 1:2) {                # for each of the two statistics our function returns:
+    ci.tmp <- boot.ci(boot.res, conf = 0.95, type = c("norm", "perc"), index = i)
+    ci.res <- rbind(ci.res, data.frame(
+      gene      = g,
+      statistic = attr[i],
+      center    = boot.res$t0[i],                 # value on the original data
+      boot.SE   = sd(boot.res$t[, i]),
+      norm.low  = ci.tmp$normal[2],
+      norm.high = ci.tmp$normal[3],
+      perc.low  = ci.tmp$percent[4],
+      perc.high = ci.tmp$percent[5],
+      row.names = NULL))
+  }
+}
+
+#### Results tables ####
+knitr::kable(ci.res, digits = 5,
+             caption = "Bootstrap 95% CIs: normal approximation vs percentile")
+
+# Slope only: confint() vs the two bootstrap CIs
+slope.cmp <- merge(ci.confint, ci.res[ci.res$statistic == "slope", ], by = "gene")
+slope.cmp <- data.frame(gene = slope.cmp$gene, slope = slope.cmp$slope,
+                        confint   = sprintf("[%.5f, %.5f]", slope.cmp$lower, slope.cmp$upper),
+                        boot.norm = sprintf("[%.5f, %.5f]", slope.cmp$norm.low, slope.cmp$norm.high),
+                        boot.perc = sprintf("[%.5f, %.5f]", slope.cmp$perc.low, slope.cmp$perc.high))
+knitr::kable(slope.cmp[match(three.genes, slope.cmp$gene), ], row.names = FALSE,
+             caption = "Slope: confint() vs bootstrap CIs")
+
+#### Histograms of the bootstrapped distributions ####
+{
+  op <- par(mfrow = c(2, 3), mar = c(4, 4, 3, 1), oma = c(3, 0, 0, 0))  # oma: space below grid
+  for (i in 1:2) {                                   # row 1 = slope, row 2 = Sum Sq
+    for (g in three.genes) {
+      vals <- t.res[[g]]$t[, i]
+      r    <- ci.res[ci.res$gene == g & ci.res$statistic == attr[i], ]
+      xr   <- range(c(vals, r$norm.low, r$norm.high, 0))
+      hist(vals, breaks = 40, col = ifelse(i == 1, "lightblue", "salmon"), border = "white",
+           xlim = xr, main = paste0(g, ": ", attr[i]),
+           xlab = ifelse(i == 1, "Bootstrapped slope", "Bootstrapped Sum Sq"))
+      abline(v = r$center, lwd = 2)                                         # original value
+      abline(v = c(r$norm.low, r$norm.high), col = "blue", lwd = 2, lty = 2) # normal CI
+      abline(v = c(r$perc.low, r$perc.high), col = "red",  lwd = 2, lty = 3) # percentile CI
+      if (i == 1) {
+        cc <- ci.confint[ci.confint$gene == g, ]
+        abline(v = c(cc$lower, cc$upper), col = "darkgreen", lwd = 1.5)    # confint()
+      }
+      abline(v = 0, col = "grey50")
+    }
+  }
+  # Legend in the outer margin, across the bottom of the whole figure
+  par(fig = c(0, 1, 0, 1), oma = c(0, 0, 0, 0), mar = c(0, 0, 0, 0), new = TRUE)
+  plot(0, 0, type = "n", bty = "n", xaxt = "n", yaxt = "n")
+  legend("bottom", horiz = TRUE, bty = "n", lwd = 2, cex = 0.85, xpd = TRUE,
+         col = c("black", "blue", "red", "darkgreen", "grey50"), lty = c(1, 2, 3, 1, 1),
+         legend = c("Original value", "Normal-approx. CI", "Percentile CI",
+                    "confint() (slope)", "Zero"))
+  par(op)
+}
+```
+
+#### Question 6: Interpretation
+
+##### Confidence intervals for the slope
+
+| Gene | Slope | confint() | Bootstrap: normal | Bootstrap: percentile |
+|---|---|---|---|---|
+| 40419_at, STOM (strong) | 0.0251 | [0.0148, 0.0354] | [0.0149, 0.0350] | [0.0148, 0.0356] |
+| 445_at, NKX3-1 (moderate) | −0.0039 | [−0.0063, −0.0015] | [−0.0063, −0.0015] | [−0.0063, −0.0015] |
+| 33925_at, NRGN (none) | 0.0028 | [−0.0041, 0.0096] | [−0.0035, 0.0086] | [−0.0031, 0.0092] |
+
+For the slope, all three methods agree closely for every gene. The bootstrapped slopes form a roughly symmetric, bell-shaped distribution centred on the original value, which is the situation in which the normal approximation, the percentiles and the t-based `confint()` interval all give the same answer. The conclusions match Question 5: the intervals for 40419_at (entirely above 0) and 445_at (entirely below 0) exclude zero, while the interval for 33925_at contains zero. For 33925_at, `confint()` is slightly wider than both bootstrap intervals, a known tendency of bootstrap intervals to be a little narrow at moderate sample sizes.
+
+##### Confidence intervals for the variance explained (Sum Sq)
+
+| Gene | Sum Sq | Bootstrap SE | Bootstrap: normal | Bootstrap: percentile |
+|---|---|---|---|---|
+| 40419_at, STOM (strong) | 14.61 | 5.83 | [2.72, 25.56] | [5.07, 28.75] |
+| 445_at, NKX3-1 (moderate) | 0.358 | 0.226 | [−0.121, 0.765] | [0.050, 0.913] |
+| 33925_at, NRGN (none) | 0.180 | 0.542 | [−1.133, 0.991] | [0.001, 1.958] |
+
+For Sum Sq, the two bootstrap intervals disagree, and the disagreement grows as the relationship weakens.
+
+- **Why:** Sum Sq can never be negative. Its bootstrap distribution is therefore skewed to the right, with a long upper tail, and when the true effect is small it piles up against zero. The normal approximation assumes a symmetric bell curve, so it places the interval symmetrically around a bias-corrected centre. The percentile interval simply follows the actual shape of the distribution.
+- **Bias:** Resampling with replacement tends to *inflate* the variance explained: even with no real association, a resampled dataset usually fits a slope that explains some variance by chance. The bootstrap mean therefore lies above the original value, and `boot.ci()`'s normal interval corrects for this by shifting its centre downward. That shift is why the normal intervals sit to the left of the percentile intervals for all three genes.
+
+##### How agreement depends on the strength of the relationship
+
+- **Strong (40419_at):** The bootstrap distribution of Sum Sq is far from zero and fairly bell-shaped, with a mild right skew. The two intervals overlap heavily: the normal interval [2.72, 25.56] is shifted about 2–3 units left of the percentile interval [5.07, 28.75], and both clearly exclude zero.
+- **Moderate (445_at):** The distribution is closer to zero and more skewed. The intervals disagree more, and the normal interval's lower end falls below 0 (−0.121), an impossible value for a sum of squares. The percentile interval [0.050, 0.913] stays positive.
+- **None (33925_at):** The distribution is piled up at zero with a long right tail. The bootstrap standard error (0.54) is three times larger than the original value (0.18). The normal interval [−1.133, 0.991] is centred near zero and runs well into negative values, while the percentile interval runs from 0.001 to 1.958. The two intervals barely resemble each other, and the normal one is clearly wrong.
+
+The weaker the relationship, the closer Sum Sq gets to its boundary of zero, the more skewed its bootstrap distribution becomes, and the worse the normal approximation performs. For a statistic like Sum Sq, the percentile interval is the more trustworthy choice. For the slope, which has no boundary and a symmetric distribution, the choice of method makes little difference.
+
+One more point: because Sum Sq can never be negative, its confidence interval cannot be used to test "no association" the way the slope's can. Even when there is no relationship, the percentile interval only reaches down to 0 rather than straddling it. The slope interval, which either contains or excludes zero, is the right tool for that question.
+
+
+## Question 7
+
+For this question you will need to download a dataset from GEO that includes a continuous variable annotation (RNA-seq or microarray data are both fine). If the dataset was generated using microarray technology, check the level of normalization across samples with a boxplot at minimum, and normalize the data first if it is not already comparable across samples.
+
+Fit a linear model with the continuous annotation as the dependent variable and each gene’s expression as the independent variable, one gene at a time, and obtain an ANOVA p-value for each fit. Calculate a Bonferroni-corrected p-value and an FDR-corrected p-value for this set of p-values, and add all three (raw, Bonferroni, FDR) as new columns on the downloaded data table. Generate a scatter plot, for each of the three p-value measures, with genes ordered by significance on the x-axis and −log10
+(p-value) on the y-axis. Describe your findings, including any changes in gene ranking by significance that result from the different corrections.
+
+For each gene, compare average expression between the treatment and control samples (the same grouping used by the fold-change calculation performed automatically when the dataset was downloaded) using a Mann-Whitney U test. Calculate FDR and Bonferroni-corrected p-values for this set of p-values, and add the expression differences and p-values as new columns on the data table. Then compare your results, both fold change and p-values, to the fold change and p-values that were already returned by the download function itself. Describe your findings in plain English.
+
+To complete part (b): download the dataset following the instructions from Week 1 (the download function performs a differential expression analysis automatically). Split the raw expression columns into treatment and control samples. For each gene, calculate the average expression in each group and divide the treatment average by the control average to obtain an ad-hoc fold change. Run a Mann-Whitney U test on each gene comparing treatment to control, and calculate FDR- and Bonferroni-corrected p-values from the resulting set. Add the ad-hoc fold change and both sets of corrected p-values as new columns on the table returned by the download function. Finally, compare your ad-hoc fold change to the fold change already calculated by the download function, and compare your p-values to the p-values it already returns.
+
+
+```{r Q7 set-up, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5, fig.width=8, results='show', cache=FALSE}
+
+
+#### Q7 setup: GSE11882 (GPL570 array), continuous variable = age ####
+library(GEOquery); library(limma); library(data.table); library(org.Hs.eg.db)
+options(timeout = 1200)
+
+DS  <- "GSE11882"
+gpl <- "GPL570"
+cache_dir <- "/Users/coddiecurry/Documents/Brandeis/Fall 2026/RBIF-111/RBIF111-Bioinformatics/Week4/GEOcache"
+q7_rds    <- "GSE11882_Q7_ArrayData.rds"
+
+if (file.exists(q7_rds)) {
+  ArrayData <- readRDS(q7_rds)
+  cat("Loaded ArrayData from", q7_rds, "\n")
+} else {
+  #### Series matrix (already downloaded in Week 4; downloads only if missing) ####
+  if (!requireNamespace("curl", quietly = TRUE)) install.packages("curl")
+  dir.create(cache_dir, showWarnings = FALSE)
+  gse_file <- file.path(cache_dir, "GSE11882_series_matrix.txt.gz")
+  for (k in 1:10) {
+    if (file.exists(gse_file) && file.size(gse_file) == 41282166) break
+    try(curl::multi_download(
+      "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE11nnn/GSE11882/matrix/GSE11882_series_matrix.txt.gz",
+      gse_file, resume = TRUE), silent = TRUE)
+  }
+  stopifnot(file.size(gse_file) == 41282166)
+
+  #### Parse once; add the probe IDs GEODataDownload() needs ####
+  gset0 <- GEOquery::getGEO(filename = gse_file, getGPL = FALSE)
+  if (ncol(fData(gset0)) == 0)
+    fData(gset0) <- data.frame(ID = featureNames(gset0), row.names = featureNames(gset0))
+  getGEO <- function(...) {                      # temporary wrapper: return the parsed copy
+    a <- list(...)
+    if (!is.null(a$filename) && normalizePath(a$filename) == normalizePath(gse_file)) return(gset0)
+    GEOquery::getGEO(...)
+  }
+
+  #### Week 1 Part 3: GEODataDownload() (array branch) ####
+  GEODataDownload <- function(DS, gpl, gsm, PlateAnnotInfo, GenerateMetaData, Technology){
+    library(DESeq2); library(limma); library(data.table)
+    if(Technology == "Array"){
+      gse_local <- file.path(cache_dir, paste0(DS, "_series_matrix.txt.gz"))
+      gset <- if (file.exists(gse_local)) list(getGEO(filename = gse_local, getGPL = FALSE)) else getGEO(DS)
+      if(length(gset) > 1) idx <- grep(gpl, attr(gset, "names")) else idx <- 1
+      gset <- gset[[idx]]
+      fvarLabels(gset) <- make.names(fvarLabels(gset))
+      comp <- gsub(" ", "", gsm); comp <- gsub(",", "", comp); gsms <- paste0(comp)
+      sml <- c(); for(i in 1:nchar(gsms)){ sml[i] <- substr(gsms,i,i)}
+      ex <- exprs(gset)
+      qx <- as.numeric(quantile(ex, c(0., 0.25, 0.5, 0.75, 0.99, 1.0), na.rm=T))
+      LogC <- (qx[5] > 100) || (qx[6]-qx[1] > 50 && qx[2] > 0) ||
+              (qx[2] > 0 && qx[2] < 1 && qx[4] < 2)
+      if(LogC){ ex[which(ex <= 0)] <- NaN; exprs(gset) <- log2(ex) }
+      sml <- paste("G", sml, sep=""); f1 <- as.factor(sml)
+      gset$description2 <- f1
+      design <- model.matrix(~description2 + 0, gset); colnames(design) <- levels(f1)
+      fit <- lmFit(gset, design)
+      cont.matrix <- makeContrasts(G1-G0, levels = design)
+      fit2 <- eBayes(contrasts.fit(fit, cont.matrix), 0.01)
+      tT <- topTable(fit2, adjust="fdr", sort.by = "B", number = 25000000000)
+      ex2 <- data.table(subset(tT, select=c("ID", "logFC", "P.Value", "adj.P.Val")))
+      ex2$ID <- as.character(ex2$ID)
+      plat <- PlateAnnotInfo[GPLID == gpl,][,!"GPLID", with = FALSE]
+      plat$ID <- as.character(plat$ID); plat <- plat[!duplicated(plat$ID),]
+      ex2 <- merge(plat, ex2, by = "ID")
+      exraw <- data.table(ex); exraw$ID <- as.character(rownames(ex))
+      ex2 <- merge(ex2, exraw, by = "ID")
+      return(list(Data = ex2, MetaData = as.data.table(pData(gset))))
+    }
+  }
+
+  #### GPL570 annotation (already downloaded in Week 4) ####
+  gpl_cached <- list.files(cache_dir, pattern = "^GPL570\\.soft", full.names = TRUE)
+  z <- if (length(gpl_cached)) GEOquery::getGEO(filename = gpl_cached[1]) else
+         GEOquery::getGEO("GPL570", destdir = cache_dir)
+  PlateAnnotInfo <- as.data.table(z@dataTable@table)[, c("ID", "Gene Symbol", "ENTREZ_GENE_ID"), with = FALSE]
+  PlateAnnotInfo$`Gene Symbol`  <- gsub(" ///.+", "", PlateAnnotInfo$`Gene Symbol`)
+  PlateAnnotInfo$ENTREZ_GENE_ID <- gsub(" ///.+", "", PlateAnnotInfo$ENTREZ_GENE_ID)
+  PlateAnnotInfo <- PlateAnnotInfo[`Gene Symbol` != "", ]
+  setnames(PlateAnnotInfo, c("Gene Symbol", "ENTREZ_GENE_ID"), c("SYMBOL", "ENTREZID"))
+  PlateAnnotInfo <- PlateAnnotInfo[!is.na(ENTREZID) & ENTREZID != "", ]
+  mappings <- AnnotationDbi::select(org.Hs.eg.db, keys = PlateAnnotInfo$ENTREZID,
+                                    columns = "GENENAME", keytype = "ENTREZID")
+  PlateAnnotInfo <- unique(merge(PlateAnnotInfo, mappings, by = "ENTREZID", allow.cartesian = TRUE))
+  PlateAnnotInfo <- PlateAnnotInfo[, c("ID", "ENTREZID", "SYMBOL", "GENENAME")]
+  PlateAnnotInfo$GPLID <- "GPL570"
+  rm(z)
+
+  #### Group string: 1 = age >= median ("treatment"), 0 = younger ("control") ####
+  get_age <- function(meta) {
+    meta <- as.data.frame(meta, check.names = FALSE)
+    as.numeric(gsub("[^0-9.]", "", meta[[grep("^age", names(meta), ignore.case = TRUE, value = TRUE)[1]]]))
+  }
+  age0 <- get_age(pData(gset0))
+  gsm  <- paste(ifelse(age0 >= median(age0), 1, 0), collapse = "")
+
+  ArrayData <- GEODataDownload(DS = DS, gpl = gpl, gsm = gsm,
+                               PlateAnnotInfo = PlateAnnotInfo, Technology = "Array")
+  rm(getGEO, gset0)
+  saveRDS(ArrayData, q7_rds)
+  cat("Saved ArrayData to", q7_rds, "\n")
+}
+
+#### Data table, expression matrix and age ####
+Dat  <- as.data.frame(ArrayData[["Data"]])
+Meta <- as.data.frame(ArrayData[["MetaData"]], check.names = FALSE)
+
+sample_cols <- grep("^GSM", names(Dat), value = TRUE)
+exprMat <- as.matrix(Dat[, sample_cols])            # values as downloaded
+rownames(exprMat) <- Dat$ID
+
+Meta <- Meta[match(sample_cols, Meta$geo_accession), ]
+age_col <- grep("^age", names(Meta), ignore.case = TRUE, value = TRUE)[1]
+age <- as.numeric(gsub("[^0-9.]", "", Meta[[age_col]]))
+stopifnot(identical(Meta$geo_accession, sample_cols), !anyNA(age))
+
+dim(exprMat)                                        # probes x samples
+summary(age)
+head(Dat[, c("ID", "SYMBOL", "logFC", "P.Value", "adj.P.Val")])
+
+#### Did GEODataDownload() log2-transform before limma? (same rule as inside the function) ####
+qx <- as.numeric(quantile(exprMat, c(0, 0.25, 0.5, 0.75, 0.99, 1), na.rm = TRUE))
+LogC <- (qx[5] > 100) || (qx[6] - qx[1] > 50 && qx[2] > 0) ||
+        (qx[2] > 0 && qx[2] < 1 && qx[4] < 2)
+cat("Download function log2-transformed the data before limma:", LogC, "\n")
+
+#### Normalization check (array data) ####
+exprNorm <- normalizeBetweenArrays(exprMat, method = "quantile")
+dimnames(exprNorm) <- dimnames(exprMat)
+
+{
+  op <- par(mfrow = c(2, 1), mar = c(2, 4, 3, 1))
+  boxplot(exprMat,  outline = FALSE, names = FALSE, col = "grey80", border = "grey40",
+          main = "As downloaded from GEO", ylab = "Expression")
+  boxplot(exprNorm, outline = FALSE, names = FALSE, col = "lightblue", border = "steelblue4",
+          main = "After quantile normalization", ylab = "Expression")
+  par(op)
+}
+# Week 3 found sample medians drift with age, so check that again
+summary(lm(apply(exprMat, 2, median, na.rm = TRUE) ~ age))$coefficients
+
+```   
+
+
+```{r Q7-a, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5, fig.width=8, results='show', cache=FALSE}
+
+
+#### Q7(1): age ~ expression for every gene; raw, Bonferroni and FDR p-values ####
+
+gene_p_age <- function(expression) {
+  tryCatch(anova(lm(age ~ expression))["expression", "Pr(>F)"],
+           error = function(e) NA_real_)
+}
+
+# Debug on 100 genes, then run on all of them (normalized values)
+summary(apply(exprNorm[1:100, ], 1, gene_p_age))
+system.time(p.raw <- apply(exprNorm, 1, gene_p_age))
+
+#### Add the three p-values as new columns on the downloaded data table ####
+Dat$age.p.raw  <- p.raw[Dat$ID]
+Dat$age.p.bonf <- p.adjust(Dat$age.p.raw, method = "bonferroni")
+Dat$age.p.fdr  <- p.adjust(Dat$age.p.raw, method = "BH")
+
+c(probes_tested = sum(!is.na(Dat$age.p.raw)),
+  raw_below_0.05  = sum(Dat$age.p.raw  < 0.05, na.rm = TRUE),
+  FDR_below_0.05  = sum(Dat$age.p.fdr  < 0.05, na.rm = TRUE),
+  bonf_below_0.05 = sum(Dat$age.p.bonf < 0.05, na.rm = TRUE))
+
+#### Does correction change the gene ranking? ####
+ord <- order(Dat$age.p.raw)
+top20 <- Dat[ord[1:20], c("ID", "SYMBOL", "age.p.raw", "age.p.fdr", "age.p.bonf")]
+knitr::kable(top20, digits = 30, row.names = FALSE,
+             caption = "20 most significant genes: raw, FDR and Bonferroni p-values")
+
+c(spearman_raw_vs_fdr  = cor(Dat$age.p.raw, Dat$age.p.fdr,  method = "spearman", use = "complete.obs"),
+  spearman_raw_vs_bonf = cor(Dat$age.p.raw, Dat$age.p.bonf, method = "spearman", use = "complete.obs"),
+  distinct_raw   = length(unique(na.omit(Dat$age.p.raw))),
+  distinct_fdr   = length(unique(na.omit(Dat$age.p.fdr))),
+  distinct_bonf  = length(unique(na.omit(Dat$age.p.bonf))),
+  bonf_equal_to_1 = sum(Dat$age.p.bonf == 1, na.rm = TRUE))
+
+#### Scatter plots: genes ordered by significance vs -log10(p) ####
+{
+  op <- par(mfrow = c(1, 3), mar = c(4, 4, 3, 1))
+  p.sets <- list("Raw p-value" = Dat$age.p.raw[ord],
+                 "FDR (BH)"     = Dat$age.p.fdr[ord],
+                 "Bonferroni"   = Dat$age.p.bonf[ord])
+  ymax <- max(-log10(Dat$age.p.raw), na.rm = TRUE)
+  for (nm in names(p.sets)) {
+    plot(seq_along(p.sets[[nm]]), -log10(p.sets[[nm]]), pch = ".", col = "steelblue",
+         ylim = c(0, ymax), main = nm,
+         xlab = "Genes ranked by raw p-value", ylab = "-log10(p-value)")
+    abline(h = -log10(0.05), col = "firebrick", lty = 2)
+    n.sig <- sum(p.sets[[nm]] < 0.05, na.rm = TRUE)
+    abline(v = n.sig, col = "grey50", lty = 3)
+    legend("topright", bty = "n", cex = 0.8,
+           legend = c("p = 0.05", paste(n.sig, "genes < 0.05")),
+           col = c("firebrick", "grey50"), lty = c(2, 3))
+  }
+  par(op)
+}
+
+# Zoom: first 2,000 genes, all three on one plot
+{
+  k <- 1:2000
+  plot(k, -log10(Dat$age.p.raw[ord][k]), type = "l", lwd = 2, col = "grey40",
+       ylim = c(0, ymax), xlab = "Genes ranked by raw p-value", ylab = "-log10(p-value)",
+       main = "Top 2,000 genes: raw vs FDR vs Bonferroni")
+  lines(k, -log10(Dat$age.p.fdr[ord][k]),  lwd = 2, col = "steelblue")
+  lines(k, -log10(Dat$age.p.bonf[ord][k]), lwd = 2, col = "firebrick")
+  abline(h = -log10(0.05), lty = 2)
+  legend("topright", bty = "n", lwd = 2, col = c("grey40", "steelblue", "firebrick", "black"),
+         lty = c(1, 1, 1, 2), legend = c("Raw", "FDR (BH)", "Bonferroni", "p = 0.05"))
+}
+
+```   
+
+
+
+```{r Q7-b, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5, fig.width=8, results='show', cache=FALSE}
+
+
+#### Q7(2): Mann-Whitney U test per gene, ad-hoc fold change, compare with download function ####
+
+# Same grouping as the download function: 1 = age >= median ("Treatment"), 0 = younger ("Control")
+grp <- factor(ifelse(age >= median(age), "Treatment", "Control"), levels = c("Control", "Treatment"))
+table(grp)
+
+# Use the values as downloaded, i.e. the same values the download function analysed
+trt <- exprMat[, grp == "Treatment"]
+ctl <- exprMat[, grp == "Control"]
+
+#### Average expression and ad-hoc fold change ####
+mean.trt <- rowMeans(trt, na.rm = TRUE)
+mean.ctl <- rowMeans(ctl, na.rm = TRUE)
+adhoc.FC <- mean.trt / mean.ctl                    # treatment average / control average
+
+#### Mann-Whitney U (Wilcoxon rank-sum) test per gene ####
+mw_p <- function(i) {
+  tryCatch(wilcox.test(trt[i, ], ctl[i, ], exact = FALSE)$p.value,
+           error = function(e) NA_real_)
+}
+summary(sapply(1:100, mw_p))                       # debug on 100 genes
+system.time(p.mw <- sapply(seq_len(nrow(exprMat)), mw_p))
+names(p.mw) <- rownames(exprMat)
+
+#### Add the new columns to the downloaded data table ####
+Dat$MW.mean.trt    <- mean.trt[Dat$ID]
+Dat$MW.mean.ctl    <- mean.ctl[Dat$ID]
+Dat$MW.diff        <- Dat$MW.mean.trt - Dat$MW.mean.ctl
+Dat$adhoc.FC       <- adhoc.FC[Dat$ID]
+Dat$log2.adhoc.FC  <- log2(Dat$adhoc.FC)
+Dat$MW.p.raw       <- p.mw[Dat$ID]
+Dat$MW.p.fdr       <- p.adjust(Dat$MW.p.raw, method = "BH")
+Dat$MW.p.bonf      <- p.adjust(Dat$MW.p.raw, method = "bonferroni")
+
+head(Dat[, c("ID", "SYMBOL", "logFC", "log2.adhoc.FC", "P.Value", "MW.p.raw",
+             "adj.P.Val", "MW.p.fdr", "MW.p.bonf")])
+
+#### Compare with the download function's results ####
+# limma's logFC is a difference of mean log2 values if the data were log2-transformed (LogC),
+# otherwise a difference of raw means; compare like with like
+fc.adhoc.cmp <- if (LogC) Dat$log2.adhoc.FC else Dat$MW.diff
+fc.label     <- if (LogC) "log2(ad-hoc fold change)" else "Ad-hoc difference in means"
+
+ok <- is.finite(fc.adhoc.cmp) & is.finite(Dat$logFC)
+c(FC_pearson  = cor(fc.adhoc.cmp[ok], Dat$logFC[ok]),
+  FC_same_sign = mean(sign(fc.adhoc.cmp[ok]) == sign(Dat$logFC[ok])),
+  p_spearman  = cor(Dat$MW.p.raw, Dat$P.Value, method = "spearman", use = "complete.obs"))
+
+sig.tbl <- data.frame(
+  Measure = c("Raw p < 0.05", "FDR < 0.05", "Bonferroni < 0.05"),
+  Download_function_limma = c(sum(Dat$P.Value < 0.05, na.rm = TRUE),
+                              sum(Dat$adj.P.Val < 0.05, na.rm = TRUE),
+                              sum(p.adjust(Dat$P.Value, "bonferroni") < 0.05, na.rm = TRUE)),
+  Mann_Whitney = c(sum(Dat$MW.p.raw < 0.05, na.rm = TRUE),
+                   sum(Dat$MW.p.fdr < 0.05, na.rm = TRUE),
+                   sum(Dat$MW.p.bonf < 0.05, na.rm = TRUE)))
+knitr::kable(sig.tbl, caption = "Genes significant: download function (limma) vs Mann-Whitney")
+
+# Agreement at FDR < 0.05
+table(limma_FDR = Dat$adj.P.Val < 0.05, MannWhitney_FDR = Dat$MW.p.fdr < 0.05)
+
+# Overlap of the top 100 genes by each method
+top100.limma <- Dat$ID[order(Dat$P.Value)][1:100]
+top100.mw    <- Dat$ID[order(Dat$MW.p.raw)][1:100]
+cat("Top-100 genes shared by limma and Mann-Whitney:", length(intersect(top100.limma, top100.mw)), "\n")
+
+#### Plots ####
+{
+  op <- par(mfrow = c(1, 3), mar = c(4, 4, 3, 1))
+  # (i) fold changes
+  plot(Dat$logFC, fc.adhoc.cmp, pch = ".", col = rgb(0, 0, 0, 0.3),
+       xlab = "Download function logFC (limma)", ylab = fc.label,
+       main = "Fold change: ad-hoc vs download function")
+  abline(0, 1, col = "firebrick", lwd = 2); abline(h = 0, v = 0, lty = 3)
+  # (ii) raw p-values
+  plot(-log10(Dat$P.Value), -log10(Dat$MW.p.raw), pch = ".", col = rgb(0, 0, 0, 0.3),
+       xlab = "-log10(p), limma (download function)", ylab = "-log10(p), Mann-Whitney",
+       main = "Raw p-values")
+  abline(0, 1, col = "firebrick", lwd = 2)
+  # (iii) FDR-adjusted p-values
+  plot(-log10(Dat$adj.P.Val), -log10(Dat$MW.p.fdr), pch = ".", col = rgb(0, 0, 0, 0.3),
+       xlab = "-log10(FDR), limma", ylab = "-log10(FDR), Mann-Whitney",
+       main = "FDR-adjusted p-values")
+  abline(0, 1, col = "firebrick", lwd = 2)
+  abline(h = -log10(0.05), v = -log10(0.05), lty = 2, col = "grey50")
+  par(op)
+}
+
+# Volcano-style comparison: does Mann-Whitney find the same genes?
+{
+  plot(Dat$logFC, -log10(Dat$P.Value), pch = ".", col = "grey60",
+       xlab = "logFC (download function)", ylab = "-log10(p), limma",
+       main = "Genes significant by Mann-Whitney (FDR < 0.05) shown in red")
+  sel <- which(Dat$MW.p.fdr < 0.05)
+  points(Dat$logFC[sel], -log10(Dat$P.Value[sel]), pch = ".", col = "firebrick")
+}
+
+
+```   
+
+
+#### Question 7: Interpretation
+
+**Dataset:** GSE11882, 173 human brain samples on GPL570 arrays, with donor age as the continuous variable. The boxplots show that, although the submitters normalized the data in GeneSpring, the per-sample distributions still differ, and sample medians drift with age (slope −0.00069 per year, p = 2.9 × 10⁻⁷, as found in Week 3). The data were therefore quantile-normalized before part 1. After normalization every array has the same distribution.
+
+##### Part 1: age ~ expression for each gene
+
+| Measure | Genes < 0.05 |
+|---|---|
+| Raw p-value | 17,604 (40%) |
+| FDR (BH) | 13,962 (32%) |
+| Bonferroni | 2,147 (4.9%) |
+
+All 44,134 probes were tested. Age is associated with expression in a very large number of genes: 17,604 at raw p < 0.05, against about 2,200 expected by chance (these counts match Week 3 Question 4, which used the same normalized data and model). The strongest is **CX3CL1** (823_at, raw p = 1.4 × 10⁻²⁰), the same top gene as in Weeks 3 and 4; a second CX3CL1 probe (203687_at) is ranked second. Even after the strict Bonferroni correction CX3CL1 remains extremely significant (p = 6.3 × 10⁻¹⁶), and **2,147 probes** survive Bonferroni.
+
+**Effect of the corrections on ranking.** Neither correction changes the *order* of the genes. Both are monotone transformations of the raw p-value: a gene with a smaller raw p-value can never end up with a larger corrected one. The scatter plots therefore show the same ordering, shifted downward:
+
+- **Bonferroni** multiplies every p-value by the number of tests (44,134 probes), so on the −log10 scale its curve is the raw curve shifted down by a constant amount, log10(44,134) ≈ 4.6 (from 19.8 to 15.2 for the top gene). Values that would exceed 1 are capped at 1, which creates a huge block of tied values: **40,043 probes (91%) have Bonferroni p = 1**, leaving only 4,092 distinct values. That is why the Spearman correlation between raw and Bonferroni p-values is only 0.50: the order of the top genes is unchanged, but most genes become indistinguishable.
+- **FDR (BH)** multiplies the p-value of the gene ranked *k* by roughly (number of tests ÷ *k*). The shift is therefore large for the very top genes (where it equals Bonferroni) and shrinks further down the list: at rank 2,000 the gap is only about log10(44,134 / 2,000) ≈ 1.3. BH also enforces that adjusted values never decrease down the list, which creates ties, so the number of distinct values drops from 44,134 (raw) to 31,912 (FDR). The Spearman correlation between raw and FDR p-values is 1.00. In the top-20 table, for example, C1orf162 and HSBP1 have different raw p-values but share the same FDR value.
+
+The only "change in ranking" is therefore that some genes become tied after correction. Which genes count as significant changes a lot, while their relative order does not.
+
+##### Part 2: older ("treatment", age ≥ median) vs younger ("control") donors
+
+The download function had log2-transformed the data before running limma (`LogC` = TRUE), so its `logFC` (a difference in mean log2 values) was compared with log2 of the ad-hoc fold change (treatment mean ÷ control mean).
+
+The groups contained 88 older ("treatment") and 85 younger ("control") samples.
+
+**Fold change.** The ad-hoc fold change and the download function's logFC are highly correlated (**r = 0.925**) and agree in direction for **95.9%** of genes. They are not identical: limma's logFC compares geometric means (averages on the log scale), while the ad-hoc value compares ordinary arithmetic means, which are pulled up more by a few high values. The two measures therefore differ most for genes with skewed expression or outliers. HSPA6 is an example: limma's logFC is 0.29, but log2 of the ad-hoc fold change is 1.08, because a few very high values in the older group raise its arithmetic mean.
+
+**p-values.**
+
+| Measure | Download function (limma) | Mann-Whitney |
+|---|---|---|
+| Raw p < 0.05 | 27,861 | 26,129 |
+| FDR < 0.05 | 25,718 | 22,322 |
+| Bonferroni < 0.05 | 3,286 | 3,828 |
+
+The two tests largely agree on which genes differ between older and younger donors (Spearman correlation of p-values = **0.920**; **83 of the top 100 genes** are shared). At FDR < 0.05:
+
+| | Mann-Whitney not significant | Mann-Whitney significant |
+|---|---|---|
+| **limma not significant** | 16,879 | 1,537 |
+| **limma significant** | 4,933 | 20,785 |
+
+The two methods give the same call for 37,664 of 44,134 probes (85%), and 81% of limma's significant genes (20,785 of 25,718) are also significant by Mann-Whitney. The volcano plot shows that the disagreements are mostly genes with small fold changes and modest p-values (grey points near the bottom).
+
+limma calls more genes at raw p and FDR, but Mann-Whitney calls more after Bonferroni (3,828 vs 3,286). limma uses the actual expression values plus a moderated variance that borrows information across genes, which gives it more power for moderate effects. Mann-Whitney uses only ranks, which loses some information but makes no normality assumption, so a few outlying samples cannot inflate its variance. With 85 and 88 samples per group, genes where older and younger donors are almost completely separated get extremely small rank-test p-values, while the same genes can have their limma p-values weakened by outliers. That is why Mann-Whitney keeps more genes at the strictest threshold.
+
+**Caveats.** The number of "significant" genes is very large in both parts, as it was in Week 3. Three reasons call for caution:
+1. Part 2 used the values as downloaded (to match the download function), which still contain the age-related intensity drift that normalization removes. This probably explains why part 2 finds far more genes at FDR < 0.05 (25,718 with limma) than part 1 does on normalized data (13,962).
+2. GSE11882 includes several brain regions from each donor, so samples are not independent, and every test treats them as if they were, making the p-values too small.
+3. Splitting age at the median throws away information compared with the continuous analysis in part 1.
+
+The strongest associations (such as CX3CL1) are consistent across the continuous model, limma, Mann-Whitney and all corrections, so they are the most trustworthy findings.
+

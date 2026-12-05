@@ -53,3 +53,9 @@ GEOcache/
 .Rhistory
 .RData
 .Rproj.user/
+
+# Large data / cached downloads
+*.rds
+GEOcache/
+Week2/repoquet_quick_example/
+Week4/data/
