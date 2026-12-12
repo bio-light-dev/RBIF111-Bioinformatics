@@ -1,7 +1,6 @@
 ---
 title: "RBIF-111 Week 7 Assignment"
-subtitle: "Topic: TBD"
-author: "Your Name"
+author: "Coddie Curry"
 date: "`r Sys.Date()`"
 output:
   html_document:
@@ -11,35 +10,1282 @@ output:
     theme: flatly
 ---
 
-```{r setup, include=FALSE}
-knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+## Question 1
+
+### Part a
+
+Calculate values in “Sum Sq” and “Mean Sq” columns of the output from anova function executed on linear model. You can use, for instance, linear model of relationship between days-to-remission and expression levels of gene 34852_g_at, and run anova on the resulting model fit. Compute manually (using mean() and predict()) the values for sum of squares and mean sum of squares and confirm that these numbers are exactly what is shown in ANOVA output. Remember that for the model term, sum of the squares represents variance explained by the fit as compared to the simplest model where each prediction is the grand mean of the response, and that the residual sum of squares is the variance in the response that remained unexplained by the fit. This calculation is a review of material from an earlier week, and it sets up the data frame, referred to below as d2r.34852, that parts (b) and (c) build on.
+
+```{r Q1a, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5, fig.width=8, results='show', cache=FALSE}
+
+#### Question 1a: Manual Sum Sq and Mean Sq for lm(D2R ~ 34852_g_at) ####
+# BiocManager::install("ALL")
+library(ALL)
+data(ALL)
+
+#### Step 1: Build days-to-remission (D2R) from the phenotype dates ####
+ALL.pdat    <- pData(ALL)
+date.cr.t   <- strptime(as.character(ALL.pdat$date.cr),   "%m/%d/%Y")  # date of complete remission
+diag.t      <- strptime(as.character(ALL.pdat$diagnosis), "%m/%d/%Y")  # date of diagnosis
+days2remiss <- as.numeric(difftime(date.cr.t, diag.t, units = "days"))
+summary(days2remiss)                                   # NAs = patients with no remission date
+
+#### Step 2: Data frame d2r.34852 (used again in parts b and c) ####
+exprs.34852 <- exprs(ALL)["34852_g_at", ]
+d2r.34852   <- data.frame(G = exprs.34852, D2R = days2remiss)
+d2r.34852   <- d2r.34852[complete.cases(d2r.34852), ]  # keep patients with a known D2R
+dim(d2r.34852)
+summary(d2r.34852)
+
+#### Step 3: Fit the linear model and run anova() ####
+lm.34852  <- lm(D2R ~ G, data = d2r.34852)
+anova.tbl <- anova(lm.34852)
+anova.tbl
+
+#### Step 4: Manual sums of squares with mean() and predict() ####
+y      <- d2r.34852$D2R
+y.hat  <- predict(lm.34852)        # fitted value for each patient
+y.bar  <- mean(y)                  # grand mean = prediction of the null (intercept-only) model
+n      <- length(y)
+df.mod <- 1                        # one slope parameter (G)
+df.res <- n - 2                    # n minus intercept and slope
+
+SS.total <- sum((y - y.bar)^2)     # total variation around the grand mean
+SS.model <- sum((y.hat - y.bar)^2) # variation explained by the fit
+SS.resid <- sum((y - y.hat)^2)     # variation left unexplained
+MS.model <- SS.model / df.mod
+MS.resid <- SS.resid / df.res
+F.manual <- MS.model / MS.resid
+p.manual <- pf(F.manual, df.mod, df.res, lower.tail = FALSE)
+
+#### Step 5: Compare side by side ####
+compare <- data.frame(
+  Df_anova      = anova.tbl$Df,
+  Df_manual     = c(df.mod, df.res),
+  SumSq_anova   = anova.tbl$`Sum Sq`,
+  SumSq_manual  = c(SS.model, SS.resid),
+  MeanSq_anova  = anova.tbl$`Mean Sq`,
+  MeanSq_manual = c(MS.model, MS.resid),
+  row.names     = c("G (model)", "Residuals"))
+compare
+c(F_anova = anova.tbl$`F value`[1], F_manual = F.manual,
+  p_anova = anova.tbl$`Pr(>F)`[1],  p_manual = p.manual)
+
+# Exact match (up to floating-point rounding), and SS.model + SS.resid = SS.total
+stopifnot(isTRUE(all.equal(compare$SumSq_anova,  compare$SumSq_manual)),
+          isTRUE(all.equal(compare$MeanSq_anova, compare$MeanSq_manual)),
+          isTRUE(all.equal(SS.model + SS.resid,  SS.total)))
+c(SS.model = SS.model, SS.resid = SS.resid, SS.total = SS.total,
+  R.squared = SS.model / SS.total, R2_from_lm = summary(lm.34852)$r.squared)
+
+#### Step 6: Plots ####
+# The whole figure sits in one { } block so RStudio draws both panels together
+{
+  op <- par(mfrow = c(1, 2))
+  # (left) data, fitted line, grand mean, and the residuals the SS are built from
+  plot(D2R ~ G, data = d2r.34852, pch = 19, col = "grey40",
+       xlab = "34852_g_at expression (log2)", ylab = "Days to remission",
+       main = "D2R vs 34852_g_at")
+  segments(d2r.34852$G, y, d2r.34852$G, y.hat, col = "firebrick", lty = 3)  # residuals
+  abline(lm.34852, col = "steelblue", lwd = 2)                               # fitted line
+  abline(h = y.bar, col = "darkorange", lwd = 2, lty = 2)                    # grand mean
+  legend("topright", bty = "n", cex = 0.8,
+         legend = c("Fitted line", "Grand mean", "Residual"),
+         col = c("steelblue", "darkorange", "firebrick"), lty = c(1, 2, 3), lwd = c(2, 2, 1))
+  # (right) how the total sum of squares splits into model and residual parts
+  bp <- barplot(c(Total = SS.total, Model = SS.model, Residual = SS.resid),
+                col = c("grey70", "steelblue", "firebrick"),
+                main = "Partition of the sum of squares", ylab = "Sum of squares",
+                ylim = c(0, SS.total * 1.15))
+  text(bp, c(SS.total, SS.model, SS.resid),
+       labels = format(round(c(SS.total, SS.model, SS.resid)), big.mark = ","), pos = 3, cex = 0.8)
+  par(op)
+}
+
 ```
 
-## Overview
+#### Question 1a: How the code works
 
-_Briefly describe the goal of this assignment and the methods used._
+1. **Days to remission:** `pData(ALL)` gives the phenotype table. The diagnosis date and the complete-remission date (`date.cr`) are stored as text, so `strptime()` turns them into dates, and `difftime()` gives the number of days between them.
+2. **The `d2r.34852` data frame:** It pairs each patient's expression of probe `34852_g_at` (`G`) with their days to remission (`D2R`). The 32 patients with no remission date are dropped with `complete.cases()`, which leaves 96 patients. Parts (b) and (c) reuse this data frame.
+3. **Model and ANOVA:** `lm(D2R ~ G)` fits a straight line. `anova()` returns the table whose "Sum Sq" and "Mean Sq" columns are checked here.
+4. **Manual calculation:** `mean(y)` is the grand mean, which is the prediction of the simplest model (intercept only). `predict(lm.34852)` gives the fitted value for each patient. From these:
+   - **Model SS** (`SS.model`): the squared differences between each fitted value and the grand mean, added up. This is the variation explained by the line.
+   - **Residual SS** (`SS.resid`): the squared differences between each observed and fitted value, added up. This is the variation the line leaves unexplained.
+   - **Mean Sq** (`MS.model`, `MS.resid`): each sum of squares divided by its degrees of freedom, which is 1 for the model (one slope) and 94 for the residuals (96 patients minus the intercept and slope).
+   - **F** (`F.manual`): the model mean square divided by the residual mean square. `pf()` gives its p-value.
+5. **Comparison:** The table puts the `anova()` values next to the manual ones. `stopifnot(all.equal(...))` stops the document if any value differs beyond floating-point rounding. The same check confirms that the model and residual sums of squares add up to the total.
+6. **Plots:** The left panel shows the data, the fitted line, the grand mean, and each residual as a dotted red segment. The right panel shows how the total sum of squares splits into the model and residual parts.
 
-## Data
+#### Question 1a: Interpretation
 
-```{r load-data}
-# Data for this week lives in the data/ folder next to this file, e.g.:
-# df <- read.csv("data/your_file.csv")
+| Term | Df | Sum Sq (anova = manual) | Mean Sq (anova = manual) |
+|---|---|---|---|
+| G (model) | 1 | 5,996.9 | 5,996.9 |
+| Residuals | 94 | 18,488.9 | 196.7 |
+
+The manual values match `anova()` exactly, and so do F = 30.49 and p = 2.97 × 10⁻⁷.
+
+- **Total SS = 24,485.8:** the variation in D2R around the grand mean (65.5 days).
+- **Model SS = 5,996.9:** the part the line explains. Dividing it by the total SS gives R² = **0.245** (the same value `summary(lm)` reports), so this gene explains about a quarter of the variation.
+- **Residual SS = 18,488.9:** the part left unexplained. The residual mean square (196.7) is the estimated error variance, so a typical prediction is off by about 14 days (its square root).
+
+The slope is negative: higher `34852_g_at` expression goes with faster remission. One patient has an unusually low D2R (4 days), which part (c) examines. These numbers measure fit on the same data used to build the model, so they are optimistic. Parts (b) and (c) estimate accuracy on unseen data.
+
+### Part b
+
+Study how assessment of predictive accuracy of the model changes from one run of five-fold cross-validation to another. Compare it to the stability of assessment of accuracy by bootstrap. Use 10, 100 and 1000 bootstrap samples and study how stability of predictive accuracy by bootstrap depends on the number of bootstrap samples used. In this exercise, in order to assess “stability” of a whole resampling run, you need to repeat the whole run multiple times. For instance, for cross-validation, use the five-fold cross-validation core code from the Notes, repeat the whole cross-validation N.rep times, see how much the results change from run to run. Same for bootstrap. Draw a boxplot that compares distributions of per-run MSE obtained with each of the four methods (cross-validation, bootstrap with n=10, 100, 1000): after N.rep repetitions of the code from the Notes you should have N.rep estimates for the MSE.
+
+```{r Q1b, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5, fig.width=8, results='show', cache=FALSE}
+
+#### Question 1b: Stability of 5-fold CV vs bootstrap (n = 10, 100, 1000) ####
+# d2r.34852: the data.frame built in part (a)
+set.seed(111)                                   # reproducible resampling
+n.sim  <- 100                                   # number of times to rerun the whole procedure (CV or boot)
+n.xval <- 5                                     # 5-fold cross-validation
+mse.xval <- numeric(n.sim)                      # one CV MSE per rerun (reused in part c)
+# list to save MSEs for the 3 bootstrap sizes
+mse.boot <- list("n10" = numeric(), "n100" = numeric(), "n1000" = numeric())
+
+# one loop, n.sim times: each pass reruns the whole 5-fold CV and all three bootstraps
+for (i.sim in 1:n.sim) {
+  #### 5-fold cross-validation (core code from the Notes) ####
+  s2.xval <- numeric()
+  # split data randomly into 5 groups for this rerun
+  xval.grps <- sample(1:dim(d2r.34852)[1] %% n.xval + 1)
+  for (i.xval in 1:n.xval) {
+    test.df   <- d2r.34852[xval.grps == i.xval, ]         # group i = test set
+    train.df  <- d2r.34852[xval.grps != i.xval, ]         # the other 4 groups = training set
+    lm.xval   <- lm(D2R ~ G, train.df)                    # fit on training data only
+    test.pred <- predict(lm.xval, test.df)                # predict on test data
+    s2.xval   <- c(s2.xval, (test.pred - test.df$D2R)^2)  # squared errors, concatenated
+  }
+  mse.xval[i.sim] <- mean(s2.xval, na.rm = TRUE)          # MSE for this rerun
+
+  #### Bootstrap with 10, 100 and 1000 resamples (core code from the Notes) ####
+  for (n.boot in c(10, 100, 1000)) {
+    s2.boot <- numeric()
+    n.obs <- dim(d2r.34852)[1]
+    for (i.boot in 1:n.boot) {
+      train.idx <- sample(n.obs, replace = TRUE)                 # bootstrap training indexes
+      test.idx  <- (1:n.obs)[!(1:n.obs) %in% train.idx]          # out-of-bag indexes = test set
+      train.df  <- d2r.34852[train.idx, ]
+      test.df   <- d2r.34852[test.idx, ]
+      lm.boot   <- lm(D2R ~ G, train.df)                         # fit on training set
+      test.pred <- predict(lm.boot, test.df)                     # predict on test set
+      s2.boot   <- c(s2.boot, (test.pred - test.df$D2R)^2)
+    }
+    # save this rerun's MSE in the matching slot of the list
+    mse.boot[[paste0("n", n.boot)]][i.sim] <- mean(s2.boot, na.rm = TRUE)
+  }
+}
+
+mse.list <- list("5-fold CV"   = mse.xval,
+                 "Boot n=10"   = mse.boot$n10,
+                 "Boot n=100"  = mse.boot$n100,
+                 "Boot n=1000" = mse.boot$n1000)
+
+#### Summarize run-to-run stability ####
+mse.train <- summary(lm.34852)$sigma^2          # residual MS from part (a), fit on all data
+stab <- t(sapply(mse.list, function(m)
+  c(mean = mean(m), sd = sd(m), min = min(m), max = max(m),
+    range = diff(range(m)), CV.pct = 100 * sd(m) / mean(m))))
+round(stab, 2)
+mse.train
+
+#### Boxplot of per-run MSE for the four methods ####
+{
+  boxplot(mse.list, col = c("grey70", "lightblue", "steelblue", "navy"),
+          ylab = "MSE estimate per run (days²)",
+          main = paste0("Run-to-run variability of predictive MSE (", n.sim, " runs each)"))
+  stripchart(mse.list, vertical = TRUE, method = "jitter", jitter = 0.15,
+             pch = 19, cex = 0.4, col = adjustcolor("grey20", 0.5), add = TRUE)
+  abline(h = mse.train, lty = 2, col = "firebrick")
+  legend("topright", bty = "n", cex = 0.8, lty = 2, col = "firebrick",
+         legend = "Residual MS from full-data fit (part a)")
+}
+
 ```
 
-## Analysis
+#### Question 1b: How the code works
 
-### Question 1
+1. **Setup:** `n.sim = 100` is the number of times the whole procedure is rerun, and `n.xval = 5` sets 5-fold CV. `mse.xval` is a numeric vector with one slot per rerun. `mse.boot` is a list with one vector for each bootstrap size (`n10`, `n100`, `n1000`). `set.seed(111)` makes the results reproducible.
+2. **Outer loop (`i.sim`):** Each pass reruns the full 5-fold CV and all three bootstraps, so after 100 passes each method has 100 MSE estimates.
+3. **5-fold cross-validation (Notes code):** `sample(1:n %% 5 + 1)` randomly gives each of the 96 patients a fold label from 1 to 5. Each fold takes one turn as the test set while `lm(D2R ~ G)` is fit on the other four. The squared prediction errors are concatenated into `s2.xval`, and their mean is stored in `mse.xval[i.sim]`. `mse.xval` is reused in part (c).
+4. **Bootstrap (Notes code):** For each size `n.boot` in 10, 100 and 1000, each resample draws a training set of 96 patients with `sample(n.obs, replace = TRUE)`. The patients never drawn (the "out-of-bag" patients, about 37% of the data) become the test set. Squared errors from all resamples are concatenated into `s2.boot`, and their mean is saved in `mse.boot[["n10"]]`, `[["n100"]]` or `[["n1000"]]` at position `i.sim`.
+5. **Stability summary:** For each method, the table gives the mean, standard deviation (SD), range, and coefficient of variation (SD as a percentage of the mean) of the 100 per-run MSE estimates. A smaller spread means a more stable assessment.
+6. **Plot:** The boxplot compares the four distributions, with each run overlaid as a point. The dashed red line is the residual mean square (196.7) from fitting the model on all of the data in part (a).
 
-```{r q1}
+#### Question 1b: Interpretation
+
+| Method | Mean MSE | SD across runs | Range |
+|---|---|---|---|
+| 5-fold CV | 205.0 | 5.39 | 195.8–220.1 |
+| Bootstrap, n = 10 | 206.9 | 12.94 | 174.6–229.5 |
+| Bootstrap, n = 100 | 206.9 | 4.45 | 197.8–217.7 |
+| Bootstrap, n = 1000 | 207.8 | 1.32 | 204.6–211.5 |
+
+**Stability.** The data are the same every run, yet one 5-fold CV run can report anything from about 196 to 220, depending only on how patients are split into folds. The bootstrap gets more stable as resamples are added: with 10 it is the least stable method, with 100 it is about as stable as CV, and with 1000 it is the most stable. Each tenfold increase in resamples cuts the SD by about a factor of 3, because each run's MSE is an average over more resamples.
+
+**Accuracy.** All four methods agree: the MSE is about 205–208, a typical error of about 14 days. That is higher than the 196.7 from part (a), which was measured on the same data used to fit the line. The bootstrap is slightly higher than CV because each bootstrap training set contains only about 63% of the patients.
+
+### Part c
+
+
+Analyze impact of the putative outlier, the datapoint with the lowest days-to-remission value, upon the predictive accuracy of the model. Obtain cross-validation estimates of the model performance fit on the dataset with this datapoint removed, compare it with predictive accuracy estimates obtained for the model developed for the entire dataset. Use a procedure similar to part (b): re-run 5-fold cross-validation multiple times in order to collect a number of MSE estimates with and without the outlier data point. Draw a boxplot comparing the distributions of the two MSE estimates. In this part you do not have to select the most significant gene for each re-run of the cross-validation. We are concerned with the effect of the outlier, so you can use the same most significant gene identified in part (a), just fit a new model for it in each training set generated. In other words, take the d2r.34852 object built in part (a). Using this data frame, remove the record with the smallest D2R value. Then run a 5-fold cross validation on this dataset. Save these results in a numeric vector called mse.xval.wo.out. Then, make a box plot with mse.xval and mse.xval.wo.out together.
+
+
+```{r Q1c, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5, fig.width=8, results='show', cache=FALSE}
+
+#### Question 1c: Effect of the putative outlier (lowest D2R) on predictive accuracy ####
+# Uses d2r.34852, lm.34852, n.sim, n.xval and mse.xval from parts (a) and (b)
+
+#### Step 1: Find and remove the record with the smallest D2R ####
+out.idx <- which.min(d2r.34852$D2R)
+d2r.34852[out.idx, ]                                   # the putative outlier
+d2r.34852.wo.out <- d2r.34852[-out.idx, ]
+dim(d2r.34852.wo.out)                                  # 95 patients left
+
+#### Step 2: How much does this one point move the fitted line? ####
+lm.wo.out <- lm(D2R ~ G, data = d2r.34852.wo.out)
+rbind(with.outlier    = coef(lm.34852),
+      without.outlier = coef(lm.wo.out))
+c(R2.with = summary(lm.34852)$r.squared, R2.without = summary(lm.wo.out)$r.squared,
+  p.with  = anova(lm.34852)["G", "Pr(>F)"], p.without = anova(lm.wo.out)["G", "Pr(>F)"])
+# Leverage and influence of the point in the full-data fit
+c(leverage = unname(hatvalues(lm.34852)[out.idx]),
+  mean.leverage = 2 / nrow(d2r.34852),
+  cooks.D  = unname(cooks.distance(lm.34852)[out.idx]),
+  std.resid = unname(rstandard(lm.34852)[out.idx]))
+
+#### Step 3: Repeat 5-fold CV n.sim times without the outlier (same loop as part b) ####
+set.seed(222)
+mse.xval.wo.out <- numeric(n.sim)
+for (i.sim in 1:n.sim) {
+  s2.xval <- numeric()
+  xval.grps <- sample(1:dim(d2r.34852.wo.out)[1] %% n.xval + 1)
+  for (i.xval in 1:n.xval) {
+    test.df   <- d2r.34852.wo.out[xval.grps == i.xval, ]
+    train.df  <- d2r.34852.wo.out[xval.grps != i.xval, ]
+    lm.xval   <- lm(D2R ~ G, train.df)                    # same gene, new fit per training set
+    test.pred <- predict(lm.xval, test.df)
+    s2.xval   <- c(s2.xval, (test.pred - test.df$D2R)^2)
+  }
+  mse.xval.wo.out[i.sim] <- mean(s2.xval, na.rm = TRUE)
+}
+
+#### Step 4: Fairer comparison: full-data CV, scoring only the 95 non-outlier patients ####
+# (separates "the outlier adds one huge error" from "the outlier distorts the fit for everyone else")
+xval.mse.parts <- function(df, skip.idx, n.xval = 5) {
+  xval.grps <- sample(1:nrow(df) %% n.xval + 1)
+  s2 <- numeric(nrow(df))
+  for (i.xval in 1:n.xval) {
+    test  <- xval.grps == i.xval
+    lm.xval  <- lm(D2R ~ G, df[!test, ])
+    s2[test] <- (predict(lm.xval, df[test, ]) - df$D2R[test])^2
+  }
+  c(all = mean(s2), wo.out.point = mean(s2[-skip.idx]), out.point = s2[skip.idx])
+}
+mse.parts <- t(replicate(n.sim, xval.mse.parts(d2r.34852, out.idx)))
+
+#### Step 5: Summaries ####
+mse.c <- list("With (n = 96)"    = mse.xval,
+              "Without (n = 95)" = mse.xval.wo.out)
+round(t(sapply(mse.c, function(m) c(mean = mean(m), sd = sd(m), min = min(m), max = max(m)))), 2)
+round(colMeans(mse.parts), 1)                          # all 96 / 95 non-outliers / outlier itself
+wilcox.test(mse.xval, mse.xval.wo.out)                 # are the two distributions different?
+
+#### Step 6: Plots ####
+{
+  op <- par(mfrow = c(1, 2))
+  # (left) required boxplot: per-run CV MSE with and without the outlier
+  boxplot(mse.c, col = c("grey70", "seagreen3"), ylab = "5-fold CV MSE per run (days²)",
+          main = paste0("CV MSE with vs without outlier\n(", n.sim, " runs each)"),
+          xlab = "Putative outlier")
+  stripchart(mse.c, vertical = TRUE, method = "jitter", jitter = 0.15,
+             pch = 19, cex = 0.4, col = adjustcolor("grey20", 0.5), add = TRUE)
+  # (right) the data and the two fitted lines
+  plot(D2R ~ G, data = d2r.34852, pch = 19, col = "grey40",
+       xlab = "34852_g_at expression (log2)", ylab = "Days to remission",
+       main = "Fit with vs without outlier")
+  points(d2r.34852$G[out.idx], d2r.34852$D2R[out.idx], pch = 1, cex = 2.2, lwd = 2, col = "firebrick")
+  abline(lm.34852,  col = "grey30",    lwd = 2)
+  abline(lm.wo.out, col = "seagreen4", lwd = 2, lty = 2)
+  legend("topright", bty = "n", cex = 0.75,
+         legend = c("Fit with outlier", "Fit without outlier", "Outlier (lowest D2R)"),
+         col = c("grey30", "seagreen4", "firebrick"), lty = c(1, 2, NA), pch = c(NA, NA, 1), lwd = 2)
+  par(op)
+}
 
 ```
 
-## Conclusions
+#### Question 1c: How the code works
 
-_Summarize key findings and their biological interpretation._
+1. **Removing the outlier:** `which.min(d2r.34852$D2R)` finds the patient with the shortest time to remission (4 days, with `34852_g_at` expression of 5.01). That row is dropped to make `d2r.34852.wo.out`, which has 95 patients.
+2. **Influence of the point:** The line is refit without the point, and the intercept, slope, R² and p-value are compared with part (a). `hatvalues()` (leverage), `cooks.distance()` and `rstandard()` measure how unusual and influential the point is in the full-data fit.
+3. **Repeated cross-validation:** The same 5-fold CV loop as part (b) is rerun `n.sim` = 100 times on the reduced data, refitting `lm(D2R ~ G)` in every training set. The results are stored in `mse.xval.wo.out`. As the question allows, the same gene (`34852_g_at`) is used throughout.
+4. **A fairer comparison:** The two MSEs are averaged over different patients: one includes the outlier's own prediction error and the other does not. To separate those effects, `xval.mse.parts()` reruns 5-fold CV on the full data but records each patient's squared error separately. It reports the MSE over all 96 patients, over the 95 non-outlier patients only, and for the outlier alone.
+5. **Test and plots:** A Wilcoxon rank-sum test checks whether the two sets of 100 MSE values differ. The left panel is the required boxplot of `mse.xval` against `mse.xval.wo.out`. The right panel shows the data with the outlier circled and the regression lines fit with and without it.
 
-## Session info
+#### Question 1c: Interpretation
 
-```{r session-info}
-sessionInfo()
+| | With outlier (n = 96) | Without outlier (n = 95) |
+|---|---|---|
+| Slope | −21.9 | −18.3 |
+| R² | 0.245 | 0.187 |
+| 5-fold CV MSE (mean ± SD) | 205.0 ± 5.4 | 184.7 ± 4.5 |
+
+The outlier (D2R = 4 days) sits at the high-expression edge of the data, well below the line. It has high leverage (4.5× the average) and Cook's distance 0.44, and it pulls the slope down. Without it, the slope is flatter and R² is lower, but the gene is still clearly significant (p ≈ 10⁻⁵).
+
+Removing it lowers the CV MSE by about 20 (about 10%), and the two boxplots barely overlap (Wilcoxon p < 2.2 × 10⁻¹⁶). Most of that drop comes from the point itself: its own prediction is off by about 43 days, which adds about 17 to the average. Its effect on predictions for the other 95 patients is only about 2. So dropping it mostly removes one patient the model can't predict. It should be removed only if the 4-day value is a data error; otherwise it is real variability that the model should account for.
+
+## Question 2
+
+### Part a
+
+Use cross-validation and bootstrap in order to assess stability and predictive accuracy of the model built by choosing the gene with the most significant association with days-to-remission anew for each round of cross-validation and bootstrap (i.e. run 12K anova tests for each selected cross-validation or bootstrapped sample). This was done for cross-validation in the Notes. Do the same for bootstrap with, e.g., n=100. Similar to part (b) of Question 1, rerun each procedure (whole cross-validation or bootstrap) multiple times and observe how stable the results are. This time we want to track MSE and the actual most significant gene selected. In both methods track which genes were chosen for the model each time and generate a table with counts of top genes (e.g. gene ABC selected 256 times, CDE selected 124 times, etc). Compare the accuracy assessment with one obtained by the same techniques but using the gene chosen on the basis of anova analysis on the entire dataset. Draw a boxplot showing the distribution of MSE estimates for cross-validation and bootstrap with single pre-selected gene and with the gene selected anew in each step (as generated in this part) [you should have N.rep estimates for each type of the MSE].
+
+```{r Q2a, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5, fig.width=8, results='show', cache=FALSE}
+
+#### Question 2a: Select the best gene anew in every CV fold / bootstrap sample ####
+# Uses ALL, days2remiss, d2r.34852, n.sim, n.xval, mse.xval and mse.boot from Question 1
+library(limma)
+library(hgu95av2.db)
+x.d2r <- days2remiss                                     # D2R for all 128 patients (NA = unknown)
+
+#### Step 1: Expression matrix, response and design matrix (patients with known D2R) ####
+exprs.tmp <- exprs(ALL)[, !is.na(x.d2r)]                 # expressions of all genes, 96 patients
+d2r.tmp   <- x.d2r[!is.na(x.d2r)]                        # drop NAs from D2R as well
+design.matrix <- cbind(rep(1, length(d2r.tmp)), d2r.tmp) # intercept + D2R
+stopifnot(all.equal(unname(exprs.tmp["34852_g_at", ]), unname(d2r.34852$G)),
+          all.equal(d2r.tmp, d2r.34852$D2R))             # same patients/order as Question 1
+n.obs <- length(d2r.tmp)
+
+# Full data: all 12K genes fit against D2R; the top gene is the one used in Question 1
+topTable(eBayes(lmFit(exprs.tmp, design.matrix)), "d2r.tmp", number = 5)[, c("logFC", "t", "P.Value")]
+
+#### Step 2: 5-fold CV, best gene selected anew in every fold ####
+set.seed(333)
+all.best.xval.genes <- character()
+mse.xval.anew <- numeric()
+for (i.sim in 1:n.sim) {
+  xval.grps <- sample((1:dim(exprs.tmp)[2]) %% n.xval + 1)
+  s2.xval <- numeric()
+  for (i.xval in 1:n.xval) {                             # run 5 crossvals
+    # training expression values for all genes, and the matching rows of the design matrix
+    exprs.train  <- exprs.tmp[, xval.grps != i.xval]
+    design.train <- design.matrix[xval.grps != i.xval, ]
+    # fit all genes against D2R (12K models), then select and save the best gene
+    d2r.fit.train <- lmFit(exprs.train, design.train)
+    best.gene <- rownames(topTable(eBayes(d2r.fit.train), "d2r.tmp", number = 1))
+    all.best.xval.genes <- c(all.best.xval.genes, best.gene)
+    # data frame of the best gene, split into training and test sets
+    tmp.df   <- data.frame(G = exprs.tmp[best.gene, ], D2R = d2r.tmp)
+    train.df <- tmp.df[xval.grps != i.xval, ]
+    test.df  <- tmp.df[xval.grps == i.xval, ]
+    lm.xval   <- lm(D2R ~ G, train.df)                   # train linear model
+    test.pred <- predict(lm.xval, test.df)               # predict on the test fold
+    s2.xval   <- c(s2.xval, (test.pred - test.df$D2R)^2)
+  }
+  mse.xval.anew[i.sim] <- mean(s2.xval)                  # MSE for the whole crossval
+}
+
+#### Step 3: Bootstrap (n = 100), best gene selected anew in every sample ####
+n.boot <- 100
+all.best.boot.genes <- character()
+mse.boot.anew <- numeric()
+for (i.sim in 1:n.sim) {
+  s2.boot <- numeric()
+  for (i.boot in 1:n.boot) {
+    train.idx <- sample(n.obs, replace = TRUE)                    # bootstrap training set
+    test.idx  <- (1:n.obs)[!(1:n.obs) %in% train.idx]             # out-of-bag test set
+    # 12K models on the bootstrap sample (design rows resampled along with the columns)
+    d2r.fit.train <- lmFit(exprs.tmp[, train.idx], design.matrix[train.idx, ])
+    best.gene <- rownames(topTable(eBayes(d2r.fit.train), "d2r.tmp", number = 1))
+    all.best.boot.genes <- c(all.best.boot.genes, best.gene)
+    tmp.df   <- data.frame(G = exprs.tmp[best.gene, ], D2R = d2r.tmp)
+    lm.boot   <- lm(D2R ~ G, tmp.df[train.idx, ])
+    test.pred <- predict(lm.boot, tmp.df[test.idx, ])
+    s2.boot   <- c(s2.boot, (test.pred - tmp.df$D2R[test.idx])^2)
+  }
+  mse.boot.anew[i.sim] <- mean(s2.boot)
+}
+
+#### Step 4: Which genes were chosen, and how often? ####
+gene.table <- function(g) {
+  tab <- sort(table(g), decreasing = TRUE)
+  sym <- mapIds(hgu95av2.db, keys = names(tab), column = "SYMBOL", keytype = "PROBEID",
+                multiVals = "first")
+  data.frame(probe = names(tab), symbol = unname(sym), times = as.vector(tab),
+             percent = round(100 * as.vector(tab) / length(g), 1))
+}
+tab.xval <- gene.table(all.best.xval.genes)
+tab.boot <- gene.table(all.best.boot.genes)
+c(CV.selections = length(all.best.xval.genes), CV.distinct.genes = nrow(tab.xval),
+  boot.selections = length(all.best.boot.genes), boot.distinct.genes = nrow(tab.boot))
+head(tab.xval, 10)                                       # top genes chosen in CV folds
+head(tab.boot, 10)                                       # top genes chosen in bootstrap samples
+
+#### Step 5: Compare MSE: single pre-selected gene vs gene selected anew ####
+mse.2a <- list("CV fixed gene"      = mse.xval,      "CV reselected"      = mse.xval.anew,
+               "Boot100 fixed gene" = mse.boot$n100, "Boot100 reselected" = mse.boot.anew)
+round(t(sapply(mse.2a, function(m) c(mean = mean(m), sd = sd(m), min = min(m), max = max(m)))), 2)
+var(d2r.tmp)                                             # MSE of just predicting the mean D2R
+
+#### Step 6: Plots ####
+{
+  op <- par(mfrow = c(1, 2), mar = c(5, 4.5, 4, 1))
+  # (left) per-rerun MSE for the four procedures
+  boxplot(mse.2a, col = c("grey70", "salmon", "steelblue", "plum"), cex.axis = 0.7,
+          names = c("CV\nfixed", "CV\nreselected", "Boot100\nfixed", "Boot100\nreselected"),
+          mgp = c(3.2, 1.6, 0),
+          ylab = "MSE per rerun (days²)", las = 1,
+          main = paste0("Fixed vs reselected gene\n(", n.sim, " reruns each)"))
+  stripchart(mse.2a, vertical = TRUE, method = "jitter", jitter = 0.15,
+             pch = 19, cex = 0.35, col = adjustcolor("grey20", 0.5), add = TRUE)
+  abline(h = var(d2r.tmp), lty = 2, col = "firebrick")   # error of predicting the mean
+  mtext("dashed line = MSE of predicting the mean D2R", side = 3, line = 0.2,
+        cex = 0.65, col = "firebrick")
+  # (right) how often each gene was chosen (top 8, as % of selections)
+  top <- union(head(tab.boot$probe, 8), head(tab.xval$probe, 8))[1:8]
+  pct <- rbind(CV   = 100 * table(factor(all.best.xval.genes, levels = top)) / length(all.best.xval.genes),
+               Boot = 100 * table(factor(all.best.boot.genes, levels = top)) / length(all.best.boot.genes))
+  sym <- mapIds(hgu95av2.db, keys = top, column = "SYMBOL", keytype = "PROBEID", multiVals = "first")
+  colnames(pct) <- paste0(top, "\n(", sym, ")")
+  par(mar = c(5, 6.5, 4, 1))
+  barplot(pct, beside = TRUE, horiz = TRUE, las = 1, cex.names = 0.6,
+          col = c("salmon", "plum"), xlab = "% of selections",
+          main = "Most often selected genes")
+  legend("topright", bty = "n", fill = c("salmon", "plum"),
+         legend = c("CV folds", "Bootstrap samples"), cex = 0.75)
+  par(op)
+}
+
 ```
+
+#### Question 2a: How the code works
+
+1. **Data and design matrix (template from the assignment):** `exprs.tmp` holds the expression of all 12,625 genes for the 96 patients with a known D2R, and `d2r.tmp` is their D2R with the NAs dropped. `design.matrix <- cbind(rep(1, ...), d2r.tmp)` has an intercept column and a D2R column. `stopifnot()` confirms these are the same patients, in the same order, as `d2r.34852` from Question 1, so the fixed-gene MSEs from 1b (`mse.xval`, `mse.boot$n100`) can be compared directly.
+2. **Gene selection with limma:** `lmFit(exprs.train, design.train)` fits all 12K genes against D2R at once (one linear model per gene: expression ~ D2R). `eBayes()` computes moderated t-statistics, and `topTable(..., "d2r.tmp", number = 1)` returns the gene most significantly associated with D2R. On the full data the top gene is `34852_g_at`, the gene used in Question 1.
+3. **Matching design rows to training patients:** In each CV fold, `exprs.train` keeps only the training columns (patients), and `design.train` keeps only the matching rows of the design matrix, so each patient's expression stays paired with their own D2R. In the bootstrap, `exprs.tmp[, train.idx]` and `design.matrix[train.idx, ]` are resampled with the same indexes for the same reason.
+4. **CV loop (`all.best.xval.genes`, `mse.xval.anew`):** For each of the `n.sim` reruns, patients are randomly split into 5 folds. In each fold, the best gene is chosen on the training patients only and saved. A data frame of that gene and D2R is split into training and test sets, `lm(D2R ~ G)` is trained, and the model predicts the test fold. The mean squared error over all 5 folds is saved for that rerun.
+5. **Bootstrap loop (`all.best.boot.genes`, `mse.boot.anew`):** This has the same structure with n = 100 bootstrap samples per rerun. The out-of-bag patients serve as the test set.
+6. **Gene counts:** `gene.table()` tabulates how often each probe was selected, adds the gene symbol from `hgu95av2.db`, and gives the percentage of all selections.
+7. **Plots:** The left panel compares the per-rerun MSE for the fixed gene and the reselected gene, under both CV and the n = 100 bootstrap. The dashed line is `var(d2r.tmp)`, the error of predicting the mean D2R for everyone. The right panel shows how often the most frequently chosen genes were picked.
+
+#### Question 2a: Interpretation
+
+| Procedure (100 reruns) | Mean MSE | SD |
+|---|---|---|
+| CV, fixed gene (34852_g_at) | 205.0 | 5.39 |
+| CV, gene reselected | 264.6 | 20.11 |
+| Bootstrap n = 100, fixed gene | 206.9 | 4.45 |
+| Bootstrap n = 100, gene reselected | 297.7 | 8.83 |
+| Predicting the mean D2R | 257.7 | — |
+
+**The fixed-gene estimate is too optimistic.** In Question 1, `34852_g_at` was picked using all 96 patients, including the ones later used for testing. That is selection bias: the test patients helped choose the gene. Choosing the gene inside each training set gives the honest answer, and the MSE rises to 265 (CV) and 298 (bootstrap). Both are worse than just predicting the mean D2R (257.7, dashed line). With 12,625 genes and about 77 training patients, the "best" gene is often a chance correlation.
+
+**Reselection is also less stable.** The CV SD rises from 5.4 to 20.1 because the chosen gene changes from fold to fold.
+
+**No gene wins reliably.** CV chose 34 different genes in 500 folds, and the bootstrap chose 700 in 10,000 samples. The full-data winner `34852_g_at` (AURKA) was picked in only 30% of CV folds and 8.6% of bootstrap samples. The most common picks were the same five genes that top the full-data ranking (`34852_g_at`, `1213_at`, `35296_at`, `1074_at`, `33901_at`). Their p-values are nearly equal, so small changes in the patients reorder them.
+
+### Part b
+
+Using cross-validation and bootstrap, assess predictive accuracy of a two-gene model using the two genes most significantly associated with the response. Compare it with the assessment of the one-gene model obtained in part (a). Namely, run similar code as in part (a) (multiple repeats of five-fold cross-validation and, say, n=100 bootstrap) but the model now is 𝐷2𝑅∼𝐺1+𝐺3
+. Select the most significant genes every time anew. Make sure you use the correct design table if you use lmFit(). Generate N.rep estimates for MSE in cross-validation and bootstrap reruns, just like in part (a), and draw a boxplot comparing the distributions of MSE in reruns in part (a) (single gene, cross-validation and n=100 bootstrap) and MSE obtained in this part with the two-gene model.
+
+
+```{r Q2b, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5, fig.width=8, results='show', cache=FALSE}
+
+#### Question 2b: Two-gene model D2R ~ G1 + G2, both genes selected anew each time ####
+# Uses exprs.tmp, d2r.tmp, design.matrix, n.obs, n.sim, n.xval, n.boot,
+# mse.xval.anew and mse.boot.anew from part (a)
+
+#### Step 1: Top-2 genes from limma (all 12K genes fit against D2R) ####
+# Design matrix for the training patients only: the rows of design.matrix that match
+# the columns (patients) of the training expression matrix, so genes and D2R stay paired.
+best.genes <- function(idx, k = 2) {
+  fit <- lmFit(exprs.tmp[, idx], design.matrix[idx, ])
+  rownames(topTable(eBayes(fit), "d2r.tmp", number = k))
+}
+top2.full <- best.genes(1:n.obs)
+top2.full                                          # top two genes on the full data
+# Full-data two-gene fit, and whether the 2nd gene adds anything beyond the 1st
+g2.df  <- data.frame(D2R = d2r.tmp, G1 = exprs.tmp[top2.full[1], ], G2 = exprs.tmp[top2.full[2], ])
+lm.g1  <- lm(D2R ~ G1, g2.df)
+lm.g12 <- lm(D2R ~ G1 + G2, g2.df)
+summary(lm.g12)$coef
+cor(g2.df$G1, g2.df$G2)                            # how correlated the two genes are
+anova(lm.g1, lm.g12)                               # F-test: does G2 improve on G1 alone?
+
+#### Step 2: Rerun CV and bootstrap (n = 100), selecting both genes anew each time ####
+set.seed(444)
+mse.xval.2g <- numeric(n.sim)
+mse.boot.2g <- numeric(n.sim)
+pairs.xval  <- character()                         # gene pair chosen in every CV fold
+pairs.boot  <- character()                         # gene pair chosen in every bootstrap sample
+
+for (i.sim in 1:n.sim) {
+  #### 5-fold cross-validation ####
+  s2.xval   <- numeric()
+  xval.grps <- sample(1:n.obs %% n.xval + 1)
+  for (i.xval in 1:n.xval) {
+    train.idx <- which(xval.grps != i.xval)
+    test.idx  <- which(xval.grps == i.xval)
+    genes     <- best.genes(train.idx)             # 12K limma models, training set only
+    pairs.xval <- c(pairs.xval, paste(sort(genes), collapse = " + "))
+    tmp.df    <- data.frame(G1 = exprs.tmp[genes[1], ], G2 = exprs.tmp[genes[2], ], D2R = d2r.tmp)
+    lm.xval   <- lm(D2R ~ G1 + G2, tmp.df[train.idx, ])
+    test.pred <- predict(lm.xval, tmp.df[test.idx, ])
+    s2.xval   <- c(s2.xval, (test.pred - tmp.df$D2R[test.idx])^2)
+  }
+  mse.xval.2g[i.sim] <- mean(s2.xval, na.rm = TRUE)
+
+  #### Bootstrap, n = 100 ####
+  s2.boot <- numeric()
+  for (i.boot in 1:n.boot) {
+    train.idx <- sample(n.obs, replace = TRUE)
+    test.idx  <- (1:n.obs)[!(1:n.obs) %in% train.idx]
+    genes     <- best.genes(train.idx)
+    pairs.boot <- c(pairs.boot, paste(sort(genes), collapse = " + "))
+    tmp.df    <- data.frame(G1 = exprs.tmp[genes[1], ], G2 = exprs.tmp[genes[2], ], D2R = d2r.tmp)
+    lm.boot   <- lm(D2R ~ G1 + G2, tmp.df[train.idx, ])
+    test.pred <- predict(lm.boot, tmp.df[test.idx, ])
+    s2.boot   <- c(s2.boot, (test.pred - tmp.df$D2R[test.idx])^2)
+  }
+  mse.boot.2g[i.sim] <- mean(s2.boot, na.rm = TRUE)
+}
+
+#### Step 3: Which gene pairs were chosen? ####
+pair.table <- function(p) {
+  tab <- sort(table(p), decreasing = TRUE)
+  data.frame(pair = names(tab), times = as.vector(tab),
+             percent = round(100 * as.vector(tab) / length(p), 1))
+}
+c(CV.distinct.pairs = length(unique(pairs.xval)), boot.distinct.pairs = length(unique(pairs.boot)))
+head(pair.table(pairs.xval), 8)
+head(pair.table(pairs.boot), 8)
+
+#### Step 4: Compare one-gene (part a) vs two-gene MSE ####
+mse.2b <- list("CV 1 gene"   = mse.xval.anew, "CV 2 genes"   = mse.xval.2g,
+               "Boot 1 gene" = mse.boot.anew, "Boot 2 genes" = mse.boot.2g)
+round(t(sapply(mse.2b, function(m) c(mean = mean(m), sd = sd(m), min = min(m), max = max(m)))), 2)
+var(d2r.tmp)                                           # MSE of just predicting the mean D2R
+wilcox.test(mse.xval.2g, mse.xval.anew)$p.value     # CV: 2 genes vs 1 gene
+wilcox.test(mse.boot.2g, mse.boot.anew)$p.value     # bootstrap: 2 genes vs 1 gene
+
+#### Step 5: Boxplot ####
+{
+  boxplot(mse.2b, col = c("salmon", "tomato3", "plum", "orchid4"), las = 1,
+          ylab = "MSE per rerun (days²)",
+          ylim = range(c(unlist(mse.2b), var(d2r.tmp))) * c(0.97, 1.06),
+          main = paste0("One vs two reselected genes (", n.sim, " reruns each)"))
+  stripchart(mse.2b, vertical = TRUE, method = "jitter", jitter = 0.15,
+             pch = 19, cex = 0.35, col = adjustcolor("grey20", 0.5), add = TRUE)
+  abline(h = var(d2r.tmp), lty = 2, col = "firebrick")
+  legend("top", bty = "n", cex = 0.75, lty = 2, col = "firebrick", horiz = TRUE,
+         legend = "MSE of predicting the mean D2R")
+}
+
+```
+
+#### Question 2b: How the code works
+
+1. **Choosing the top two genes (`best.genes`):** This uses the same limma approach as part (a). `lmFit()` fits all 12K genes against D2R on the training patients, and `topTable(eBayes(fit), "d2r.tmp", number = 2)` returns the two genes most significantly associated with D2R.
+2. **Correct design table:** As the question warns, the design matrix passed to `lmFit()` must match the training expression matrix. `best.genes(idx)` uses `exprs.tmp[, idx]` together with `design.matrix[idx, ]`, so the rows of the design (each patient's D2R) line up with the columns of the expression matrix, including the repeated patients in bootstrap samples.
+3. **Full-data check:** On all 96 patients, the top two genes are used to fit `lm(D2R ~ G1 + G2)`. `anova(lm.g1, lm.g12)` uses an F-test to ask whether the second gene explains significantly more variance than the first alone, and `cor(G1, G2)` shows how much the two genes overlap.
+4. **Reselection loop:** This is the same `n.sim` loop as part (a), with 5-fold CV and an n = 100 bootstrap. Every training set now selects two genes and fits `lm(D2R ~ G1 + G2)`, which then predicts the held-out patients. The chosen pair is recorded each time, sorted so that "A + B" and "B + A" count as the same pair.
+5. **Comparison:** `mse.2b` puts the one-gene MSEs from part (a) (`mse.xval.anew`, `mse.boot.anew`) next to the two-gene MSEs. Wilcoxon tests check whether the distributions differ.
+6. **Plot:** The boxplot shows all four MSE distributions (100 reruns each). The dashed line is `var(d2r.tmp)`, the error of predicting the mean D2R.
+
+#### Question 2b: Interpretation
+
+On the full data, the top two genes are `34852_g_at` (AURKA) and `35296_at` (GGPS1), which are only moderately correlated (r = 0.45). Adding the second gene significantly improves the fit (F = 12.2, p = 0.0007).
+
+| Procedure (100 reruns) | Mean MSE | SD |
+|---|---|---|
+| CV, 1 gene reselected | 264.6 | 20.11 |
+| CV, 2 genes reselected | 256.1 | 22.93 |
+| Bootstrap, 1 gene reselected | 297.7 | 8.83 |
+| Bootstrap, 2 genes reselected | 292.8 | 7.67 |
+| Predicting the mean D2R | 257.7 | — |
+
+- **Two genes are a little better than one.** The MSE drops by about 8 under CV and 5 under the bootstrap (Wilcoxon p = 0.004 and 0.0002).
+- **But still no better than using no gene.** The two-gene CV MSE (256) only matches predicting the mean (258), and the bootstrap is well above it.
+- **The chosen pairs are very unstable.** CV chose 103 different pairs and the bootstrap 3,917. The full-data pair was picked in only 15.6% of CV folds and 1.9% of bootstrap samples.
+
+Adding a second gene helps slightly, but choosing genes by significance from 12,625 candidates with so few patients still overfits.
+
+## Question 3
+
+### Part a
+
+Using the same days-to-remission outcome and gene expression predictors from this week’s Notes, build a design matrix from a moderate number of candidate genes, for example the top 20 to 50 genes ranked by ANOVA p-value against days-to-remission, following the gene-ranking approach from Question 2, part (a). Fit Ridge, Lasso, and elastic net models with cv.glmnet(), using cross-validated lambda selection for each. Report the test-set Pearson correlation and the number of nonzero coefficients for each of the three penalties, and compare these results to the two-gene ordinary least squares model from Question 2, part (b). Explain, in plain English, why Ridge, Lasso, and elastic net select different numbers of genes even when fit on the same data.
+
+```{r Q3a, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5, fig.width=8, results='show', cache=FALSE}
+
+#### Question 3a: Ridge, Lasso and elastic net on the top-ranked genes ####
+# Uses ALL and days2remiss from Question 1
+library(glmnet)
+library(limma)
+
+#### Step 1: Data: patients x genes matrix and D2R response ####
+X.all <- t(exprs(ALL)[, !is.na(days2remiss)])            # 96 patients x 12,625 genes
+y.all <- days2remiss[!is.na(days2remiss)]
+dim(X.all)
+
+#### Step 2: Train/test split (80/20, as in the Notes) ####
+set.seed(42)
+train.idx <- sample(nrow(X.all), floor(0.8 * nrow(X.all)))
+X.train.all <- X.all[train.idx, ];  y.train <- y.all[train.idx]
+X.test.all  <- X.all[-train.idx, ]; y.test  <- y.all[-train.idx]
+c(train = length(y.train), test = length(y.test))
+
+#### Step 3: Rank genes against D2R on the TRAINING set only (Question 2a approach) ####
+# Ranking on all patients would leak test-set information into gene selection (see Q2a).
+n.top <- 30                                              # candidate genes kept
+rank.genes <- function(X, y, k) {
+  design <- cbind(1, d2r = y)
+  rownames(topTable(eBayes(lmFit(t(X), design)), "d2r", number = k))
+}
+top.genes <- rank.genes(X.train.all, y.train, n.top)
+head(top.genes, 10)
+X.train <- X.train.all[, top.genes]                     # design matrix: 77 x 30
+X.test  <- X.test.all[,  top.genes]
+
+#### Step 4: Fit Ridge, elastic net and Lasso with cross-validated lambda ####
+foldid <- sample(rep(1:5, length.out = nrow(X.train)))   # same 5 folds for all three penalties
+alphas <- c("Ridge (alpha = 0)" = 0, "Elastic net (alpha = 0.5)" = 0.5, "Lasso (alpha = 1)" = 1)
+cv.fits <- lapply(alphas, function(a) cv.glmnet(X.train, y.train, alpha = a, foldid = foldid))
+
+#### Step 5: Two-gene OLS model from Question 2b (top 2 training genes) ####
+ols.df.train <- data.frame(D2R = y.train, G1 = X.train[, 1], G2 = X.train[, 2])
+ols.df.test  <- data.frame(D2R = y.test,  G1 = X.test[, 1],  G2 = X.test[, 2])
+lm.2g <- lm(D2R ~ G1 + G2, ols.df.train)
+pred.ols <- predict(lm.2g, ols.df.test)
+
+#### Step 6: Test-set Pearson r, test MSE and number of nonzero coefficients ####
+preds <- c(lapply(cv.fits, function(f) as.numeric(predict(f, newx = X.test, s = "lambda.min"))),
+           list("Two-gene OLS (Q2b)" = pred.ols))
+results <- data.frame(
+  method   = names(preds),
+  lambda   = c(sapply(cv.fits, function(f) f$lambda.min), NA),
+  r.test   = sapply(preds, function(p) cor(y.test, p)),
+  p.value  = sapply(preds, function(p) cor.test(y.test, p)$p.value),
+  mse.test = sapply(preds, function(p) mean((y.test - p)^2)),
+  n.genes  = c(sapply(cv.fits, function(f) sum(coef(f, s = "lambda.min")[-1] != 0)), 2),
+  row.names = NULL)
+results$lambda <- round(results$lambda, 3)
+results[, 3:5] <- signif(results[, 3:5], 3)
+results
+c(test.mse.predict.mean = mean((y.test - mean(y.train))^2))   # baseline: predict training mean
+
+# Which genes did Lasso and elastic net keep?
+coef.mat <- sapply(cv.fits, function(f) as.numeric(coef(f, s = "lambda.min"))[-1])
+rownames(coef.mat) <- top.genes
+round(coef.mat[rowSums(coef.mat[, 2:3] != 0) > 0, ], 2)
+
+#### Step 7: One split is noisy: repeat the whole procedure on 50 random splits ####
+n.split <- 50
+rep.res <- t(replicate(n.split, {
+  tr  <- sample(nrow(X.all), floor(0.8 * nrow(X.all)))
+  g   <- rank.genes(X.all[tr, ], y.all[tr], n.top)        # rank on that split's training set
+  Xtr <- X.all[tr, g]; Xte <- X.all[-tr, g]; ytr <- y.all[tr]; yte <- y.all[-tr]
+  fid <- sample(rep(1:5, length.out = length(tr)))
+  out <- sapply(alphas, function(a) {
+    f <- cv.glmnet(Xtr, ytr, alpha = a, foldid = fid)
+    p <- as.numeric(predict(f, newx = Xte, s = "lambda.min"))
+    c(r = suppressWarnings(cor(yte, p)), n = sum(coef(f, s = "lambda.min")[-1] != 0))
+  })
+  ols <- lm(ytr ~ Xtr[, 1] + Xtr[, 2])
+  p.ols <- cbind(1, Xte[, 1:2]) %*% coef(ols)
+  c(out["r", ], OLS = cor(yte, p.ols), out["n", ])
+}))
+colnames(rep.res) <- c("Ridge", "EN", "Lasso", "OLS2", "n.Ridge", "n.EN", "n.Lasso")
+r.rep <- rep.res[, 1:4]
+r.rep[is.na(r.rep)] <- 0          # a model that keeps no genes predicts a constant: r = 0
+round(rbind(mean.r = colMeans(r.rep), sd.r = apply(r.rep, 2, sd)), 3)
+round(rbind(mean.genes = colMeans(rep.res[, 5:7]), min = apply(rep.res[, 5:7], 2, min),
+            max = apply(rep.res[, 5:7], 2, max)), 1)
+
+#### Step 8: Plots ####
+{
+  op <- par(mfrow = c(1, 2), mar = c(5, 4.5, 4, 1))
+  cols <- c("steelblue", "mediumpurple", "darkorange", "grey60")
+  # (left) test-set r across 50 splits; red diamond = the single split reported above
+  boxplot(r.rep, col = cols, names = c("Ridge", "Elastic\nnet", "Lasso", "2-gene\nOLS"),
+          mgp = c(3, 1.6, 0), cex.axis = 0.8, las = 1, ylab = "Test-set Pearson r",
+          main = paste0("Test-set correlation\n(", n.split, " random 80/20 splits)"))
+  abline(h = 0, lty = 3, col = "grey40")
+  points(1:4, results$r.test, pch = 18, cex = 1.8, col = "firebrick")
+  mtext("red diamond = the single split in the table", side = 3, line = 0.2,
+        cex = 0.65, col = "firebrick")
+  # (right) coefficients each penalty gives the 30 candidate genes (single split)
+  ord <- order(coef.mat[, 1])
+  matplot(coef.mat[ord, ], type = "p", pch = c(16, 17, 15), col = cols[1:3], las = 1,
+          xlab = "Candidate gene (sorted)",
+          ylab = "Coefficient (days per log2 unit)", main = "Coefficients by penalty")
+  abline(h = 0, lty = 3, col = "grey40")
+  legend("topleft", bty = "n", pch = c(16, 17, 15), col = cols[1:3], cex = 0.75,
+         legend = paste0(c("Ridge", "Elastic net", "Lasso"), " (", results$n.genes[1:3], " nonzero)"))
+  par(op)
+}
+
+```
+
+#### Question 3a: How the code works
+
+1. **Data:** `X.all` is a patients × genes matrix (96 × 12,625), the orientation `glmnet` expects, and `y.all` is days to remission.
+2. **Train/test split:** As in the Notes, `set.seed(42)` and `sample()` put 80% of patients (77) in the training set and 20% (19) in the test set.
+3. **Gene ranking (Question 2a approach):** `rank.genes()` fits all 12,625 genes against D2R with `lmFit()` and a design matrix of an intercept plus D2R, then takes the top `n.top = 30` genes by `topTable(eBayes(...))`. This uses only the **training** patients. Part 2a showed that ranking genes with test patients included makes accuracy look much better than it is. These 30 columns form the design matrix `X.train` (77 × 30), and the same 30 columns of the test patients form `X.test`.
+4. **Penalized fits:** `cv.glmnet()` is run with `alpha = 0` (Ridge), `0.5` (elastic net) and `1` (Lasso). Each chooses its own `lambda` (penalty strength) by 5-fold cross-validation on the training set. All three use the same `foldid`, so their CV curves are directly comparable. `glmnet` standardizes the genes internally, but it reports coefficients on the original scale.
+5. **Two-gene OLS (from Question 2b):** `lm(D2R ~ G1 + G2)` is fit on the two top-ranked training genes, with no penalty.
+6. **Reporting:** For each model, the code predicts the test patients at `lambda.min` and reports the test-set Pearson r (with `cor.test()` p-value), the test MSE, and the number of nonzero gene coefficients. As a baseline, it also reports the test MSE of predicting the training-set mean D2R.
+7. **Repeated splits:** A 19-patient test set is very noisy, so Step 7 repeats the whole procedure (split, rank genes on training, fit four models, test) on 50 random 80/20 splits. When a Lasso or elastic-net fit keeps no genes, it predicts a constant and its r is undefined. Such cases are set to r = 0.
+8. **Plots:** The left panel shows the test-set r across the 50 splits, with the single split from the table marked as red diamonds. The right panel shows, for the single split, the coefficient each penalty gives each of the 30 candidate genes.
+
+#### Question 3a: Interpretation
+
+| Model (single split) | Test r | p-value | Test MSE | Nonzero genes |
+|---|---|---|---|---|
+| Ridge (α = 0) | 0.031 | 0.90 | 354 | 30 |
+| Elastic net (α = 0.5) | 0.101 | 0.67 | 352 | 12 |
+| Lasso (α = 1) | 0.099 | 0.68 | 357 | 11 |
+| Two-gene OLS (Q2b) | −0.075 | 0.75 | 367 | 2 |
+
+On this split (19 test patients) every model does poorly. The correlations are near zero, and every MSE is worse than predicting the training mean (301).
+
+Over 50 random splits, the picture is better but the models still look alike. The mean test r is Ridge 0.30, elastic net 0.27, Lasso 0.26, and two-gene OLS 0.29, each with an SD of about 0.15. The red diamonds show that seed 42 was an unlucky split. The boxes overlap almost completely, so **no penalized model clearly beats the two-gene OLS model**. D2R is only weakly predictable from these genes.
+
+**Why the number of genes differs:**
+
+- **Ridge** penalizes the *square* of each coefficient. Small coefficients cost almost nothing, so Ridge shrinks every gene but never to exactly zero, and all 30 stay in.
+- **Lasso** penalizes the *absolute value*. For a gene that helps only a little, the cheapest choice is a coefficient of exactly zero, so Lasso drops weak genes and keeps a short list (11). Among correlated genes it tends to keep one.
+- **Elastic net** mixes the two. It still drops weak genes, but lets correlated genes stay in together, so it keeps a few more than Lasso (12).
+
+The right panel shows this: Lasso and elastic net put most genes at exactly zero and give larger weights to the few they keep, while Ridge spreads smaller weights over all 30.
+
+### Part b
+
+Select two of the genes identified in Question 2. Following the approach demonstrated in the Notes, introduce a simulated confounding variable, for example a simulated patient age correlated with both genes and with days-to-remission, and compute the raw Pearson correlation between the two genes. Then compute their partial correlation controlling for the simulated confounder. Report both sets of correlation coefficients and p-values, and explain what the difference between the raw and partial correlation tells you about whether the confounder accounts for the apparent gene-gene association.
+
+
+```{r Q3b, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5, fig.width=8, results='show', cache=FALSE}
+
+#### Question 3b: Raw vs partial correlation with a simulated confounder (age) ####
+# Uses ALL and days2remiss from Question 1
+
+#### Step 1: Two genes from Question 2 (the top two by limma) ####
+keep.pc <- !is.na(days2remiss)
+g1  <- exprs(ALL)["34852_g_at", keep.pc]         # AURKA
+g2  <- exprs(ALL)["35296_at",   keep.pc]         # GGPS1
+d2r.pc <- days2remiss[keep.pc]
+n.pc <- length(d2r.pc)
+
+#### Step 2: Simulate age as a confounder (approach from the Notes) ####
+set.seed(42)
+age.sim  <- rnorm(n.pc, mean = 40, sd = 12)
+df.pc <- data.frame(g1  = g1 + 0.15 * age.sim,   # gene 1 pushed up by age
+                    g2  = g2 + 0.12 * age.sim,   # gene 2 pushed up by age
+                    age = age.sim,
+                    d2r = d2r.pc + 0.8 * age.sim) # D2R pushed up by age
+round(cor(df.pc), 3)                             # age now correlates with everything
+
+#### Step 3: Raw correlation between the two genes ####
+raw <- cor.test(df.pc$g1, df.pc$g2)
+
+#### Step 4: Partial correlation controlling for age ####
+# Remove age from each gene with a regression, then correlate what is left
+resid.g1 <- residuals(lm(g1 ~ age, data = df.pc))
+resid.g2 <- residuals(lm(g2 ~ age, data = df.pc))
+r.partial <- cor(resid.g1, resid.g2)
+df.partial <- n.pc - 3                           # n - 2 - (one controlled variable)
+t.partial <- r.partial * sqrt(df.partial / (1 - r.partial^2))
+p.partial <- 2 * pt(-abs(t.partial), df.partial)
+# Same test as the age-adjusted regression slope (Notes, Code Chunk 6)
+summary(lm(g2 ~ g1 + age, data = df.pc))$coef["g1", ]
+if (requireNamespace("ppcor", quietly = TRUE))   # cross-check with ppcor if installed
+  print(ppcor::pcor.test(df.pc$g1, df.pc$g2, df.pc$age))
+
+#### Step 5: Reference: the genes before any age effect was added ####
+orig <- cor.test(g1, g2)
+
+cor.tab <- data.frame(
+  correlation = c("Raw (with confounded data)", "Partial, controlling for age",
+                  "Original genes (no simulated age)"),
+  r       = round(c(raw$estimate, r.partial, orig$estimate), 3),
+  p.value = signif(c(raw$p.value, p.partial, orig$p.value), 3))
+cor.tab
+
+#### Step 6: Plots ####
+{
+  op <- par(mfrow = c(1, 2))
+  age.col <- colorRampPalette(c("steelblue", "grey80", "firebrick"))(100)[
+    cut(df.pc$age, 100, labels = FALSE)]
+  # (left) raw relationship, colored by simulated age
+  plot(df.pc$g1, df.pc$g2, pch = 19, col = age.col,
+       xlab = "34852_g_at (AURKA) + age effect", ylab = "35296_at (GGPS1) + age effect",
+       main = paste0("Raw: r = ", round(raw$estimate, 2)))
+  abline(lm(g2 ~ g1, data = df.pc), lwd = 2)
+  legend("topleft", bty = "n", pch = 19, col = c("steelblue", "firebrick"),
+         legend = c("younger", "older"), cex = 0.75)
+  # (right) after removing age from both genes
+  plot(resid.g1, resid.g2, pch = 19, col = age.col,
+       xlab = "34852_g_at residual (age removed)", ylab = "35296_at residual (age removed)",
+       main = paste0("Partial (age removed): r = ", round(r.partial, 2)))
+  abline(lm(resid.g2 ~ resid.g1), lwd = 2)
+  par(op)
+}
+
+```
+
+#### Question 3b: How the code works
+
+1. **Genes:** `34852_g_at` (AURKA) and `35296_at` (GGPS1), the top two genes from Question 2, for the 96 patients with a known D2R.
+2. **Simulated confounder:** As in the Notes, `age.sim` is drawn from a normal distribution (mean 40, SD 12). A multiple of age is added to both genes and to D2R, so age is now correlated with all three.
+3. **Raw correlation:** `cor.test(g1, g2)` on the age-affected genes.
+4. **Partial correlation:** Each gene is regressed on age with `lm()`, and the residuals (the part of each gene that age does not explain) are correlated. Its p-value comes from a t-test (`t.partial`, `p.partial`), with one extra degree of freedom lost for controlling age. This gives the same p-value as the t-test for `g1` in `lm(g2 ~ g1 + age)`, which the code prints as a check. If the `ppcor` package from the Notes is installed, `pcor.test()` gives the same answer.
+5. **Reference:** The correlation of the original genes (before any age effect was added) shows what the "true" association is.
+6. **Plots:** The left panel shows the raw genes, colored from younger (blue) to older (red). The right panel shows the residuals after age is removed.
+
+#### Question 3b: Interpretation
+
+| Correlation between the two genes | r | p-value |
+|---|---|---|
+| Raw (age-affected data) | 0.973 | 1.5 × 10⁻⁶¹ |
+| Partial, controlling for age | 0.452 | 4.3 × 10⁻⁶ |
+| Original genes (no simulated age) | 0.445 | 5.5 × 10⁻⁶ |
+
+The raw correlation is almost perfect (0.97), but most of it is caused by age. In the left panel, color runs smoothly from blue to red along the line: older patients have higher values of both genes simply because age pushes both up. Controlling for age removes this shared influence and drops the correlation to 0.45, almost exactly the correlation of the original genes (0.445).
+
+So the confounder explains **most, but not all**, of the apparent association. It inflated the correlation from about 0.45 to 0.97, but the partial correlation is still clearly significant (p ≈ 4 × 10⁻⁶). The two genes are genuinely related beyond their shared link to age. Had the partial correlation fallen to near zero, the whole gene–gene association would have been due to age.
+
+
+## Question 4
+
+For this question you will need to download a dataset from GEO that contains a continuous variable annotation. This data set can be generated using either RNAseq or Micro Array technology. If a data set was generated using Micro Array technology, the level of normalization must be explored using a boxplot at a minimum; if the data is not normalized across samples, a normalization calculation must be performed on the data set prior to performing these analyses. This data set must also have at least 25 samples in the treatment and reference groups since you will be partitioning the data into different groups to perform 5-fold cross validation.
+
+### Part a
+
+Discuss cross-validation and describe how to partition data for cross-validation and the potential issues that may occur.
+
+```{r Q4a, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5, fig.width=8, results='show', cache=FALSE}
+
+#### Question 4a: Diagram of how 5-fold cross-validation partitions the samples ####
+set.seed(7)
+n.demo <- 40                                     # 40 example samples
+k      <- 5
+fold   <- sample(rep(1:k, length.out = n.demo))  # random, balanced fold labels (8 per fold)
+table(fold)
+
+{
+  op <- par(mar = c(4, 6, 5, 1))
+  plot(NA, xlim = c(0.5, n.demo + 0.5), ylim = c(0.5, k + 0.5), yaxt = "n",
+       xlab = "Sample (in original order)", ylab = "",
+       main = "5-fold cross-validation: each sample is tested exactly once")
+  axis(2, at = k:1, labels = paste("Round", 1:k), las = 1)
+  for (i in 1:k) {
+    test <- fold == i
+    rect((1:n.demo) - 0.45, k - i + 1 - 0.35, (1:n.demo) + 0.45, k - i + 1 + 0.35,
+         col = ifelse(test, "firebrick", "steelblue"), border = "white")
+  }
+  legend("top", inset = c(0, -0.11), xpd = TRUE, horiz = TRUE, bty = "n",
+         fill = c("steelblue", "firebrick"), cex = 0.85,
+         legend = c("Training (fit the model)", "Test (measure error)"))
+  par(op)
+}
+
+```
+
+#### Question 4a: How the code works
+
+The chunk makes a diagram rather than an analysis. `sample(rep(1:5, length.out = 40))` gives 40 example samples a random fold label from 1 to 5, with 8 samples per fold. This is the same trick as `sample(1:n %% 5 + 1)` in the Notes. Each row of the plot is one round of cross-validation. The red samples are held out as the test set, and the blue samples train the model.
+
+#### Question 4a: Discussion
+
+**What cross-validation is.** Cross-validation estimates how well a model will predict *new* samples, using only the data we have. Testing a model on the same samples it was fit on rewards memorizing noise, so it is always too optimistic, as Question 1 showed (196.7 in-sample versus about 205 under CV). Cross-validation instead holds some samples out, fits on the rest, and measures the error on the held-out samples.
+
+**How to partition the data (k-fold).**
+
+1. Randomly shuffle the samples and split them into *k* groups (folds) of about equal size. Five or ten folds are common.
+2. For each fold in turn, train the model on all the other folds and predict the held-out fold.
+3. Collect the prediction errors from all folds and average them (for example, the MSE). Every sample is tested exactly once, as the diagram shows.
+4. Because the split is random, repeat the whole procedure several times and look at the spread, as in Question 1b.
+
+Other schemes follow the same idea: leave-one-out (each fold is a single sample), the bootstrap (train on a resample, test on the samples left out), or a single train/test split (Question 3a).
+
+**Potential issues.**
+
+- **Information leakage (the most important one).** *Every* step that learns from the data has to happen inside the training folds, including choosing genes, normalizing, scaling and tuning parameters. Question 2a showed what happens otherwise: choosing the gene on all patients first made the MSE look like 205 when the honest estimate was about 265.
+- **Run-to-run variability.** Different random splits give different answers (in Question 1b a single 5-fold CV run ranged from 196 to 220). Repeat the CV and report the spread, not one number.
+- **Small or unbalanced folds.** With few samples, each fold is small and its error is noisy. If the outcome or groups are unbalanced, a fold can end up with almost no samples from one group. *Stratified* folds, which keep the same mix of groups in every fold, help. That is why Question 4 asks for at least 25 samples per group.
+- **Bias from smaller training sets.** Each model is trained on only part of the data (80% with 5 folds), so CV slightly *overestimates* the error of a model trained on everything. Fewer folds make this worse; more folds reduce the bias but make the estimate more variable and slower to compute.
+- **Outliers.** A single extreme sample can dominate the average error whenever it lands in a test fold, as in Question 1c.
+- **Non-independent samples.** If samples are related (the same patient twice, technical replicates, the same batch or time series), keep related samples in the same fold. Otherwise the model is tested on near-copies of its training data, and the error looks too low.
+
+
+### Part b
+
+Using the downloaded GEO dataset, identify the feature (gene) that has the greatest predictive value for the continuous outcome. Use cross-validation and bootstrap, following the approach from Question 2, part (a), in order to identify the gene with the most significant association with the continuous annotation variable, adapting the Notes code as needed. Do the same for bootstrap with n=50 simulations. For each simulation, split the data set into 5 groups for cross-validation, train a linear model for each cross-validation group, select the best fit gene, and save it to a vector (e.g. all.best.xval.genes). Refit the model using the best fit gene, extract the squared errors, and save them. Finally, return the top 5 genes that fit best the most number of times.
+
+```{r Q4b, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5, fig.width=8, results='show', cache=FALSE}
+
+#### Question 4b: Best gene for donor age (GSE11882), CV and bootstrap with n = 50 ####
+library(limma)
+
+#### Step 1: Load GSE11882 (downloaded and saved in HW6, Question 7) ####
+# Brain tissue (4 regions) from 173 samples on GPL570 arrays; continuous variable = donor age
+q4.rds <- file.path("..", "Week6", "GSE11882_Q7_ArrayData.rds")
+stopifnot(file.exists(q4.rds))                   # run the HW6 Q7 set-up chunk first if missing
+ArrayData <- readRDS(q4.rds)
+Dat  <- as.data.frame(ArrayData[["Data"]])
+Meta <- as.data.frame(ArrayData[["MetaData"]], check.names = FALSE)
+sample.cols <- grep("^GSM", names(Dat), value = TRUE)
+exprRaw <- as.matrix(Dat[, sample.cols]); rownames(exprRaw) <- Dat$ID
+symbol  <- setNames(Dat$SYMBOL, Dat$ID)
+Meta <- Meta[match(sample.cols, Meta$geo_accession), ]
+age  <- as.numeric(gsub("[^0-9.]", "", Meta[["age (yrs):ch1"]]))
+donor <- sub(",.*", "", sub("individual: ", "", Meta$characteristics_ch1))   # donor ID
+stopifnot(identical(Meta$geo_accession, sample.cols), !anyNA(age))
+dim(exprRaw)                                     # probes x samples
+summary(age)
+table(table(donor))                              # most donors gave 4 samples (brain regions)
+
+#### Step 2: Normalization check (microarray) ####
+range(exprRaw)                                   # raw scale, not log2
+exprLog  <- log2(exprRaw)
+exprNorm <- normalizeBetweenArrays(exprLog, method = "quantile")   # same as HW6
+{
+  op <- par(mfrow = c(2, 1), mar = c(2, 4, 3, 1))
+  boxplot(exprLog[, order(age)], outline = FALSE, names = FALSE, col = "grey80",
+          border = "grey40", main = "log2 expression as downloaded (samples ordered by age)",
+          ylab = "log2 expression")
+  boxplot(exprNorm[, order(age)], outline = FALSE, names = FALSE, col = "lightblue",
+          border = "steelblue4", main = "After quantile normalization", ylab = "log2 expression")
+  par(op)
+}
+# Sample medians drift with age before normalization (found in HW3/HW6)
+summary(lm(apply(exprLog, 2, median) ~ age))$coefficients["age", ]
+
+#### Step 3: Design matrix and full-data ranking (limma, as in Question 2a) ####
+design.matrix <- cbind(rep(1, length(age)), age = age)
+n.obs <- length(age)
+top.full <- topTable(eBayes(lmFit(exprNorm, design.matrix)), "age", number = 5)
+data.frame(symbol = symbol[rownames(top.full)], t = round(top.full$t, 2), p = signif(top.full$P.Value, 3))
+
+#### Step 4: CV and bootstrap with the best gene selected anew each time ####
+# Samples from the same donor are kept together (whole donors go to a fold / bootstrap sample),
+# otherwise the model would be tested on another brain region of a donor it was trained on.
+# expr, y and grp default to the normalized data, age and donor; part (c) swaps them out
+run.q4 <- function(n.sim, n.xval = 5, expr = exprNorm, y = age, grp = donor) {
+  design.matrix <- cbind(rep(1, length(y)), age = y)
+  donors <- unique(grp)
+  all.best.xval.genes <- character(); mse.xval <- numeric(); s2.xval.all <- numeric()
+  all.best.boot.genes <- character(); mse.boot <- numeric(); s2.boot.all <- numeric()
+  for (i.sim in 1:n.sim) {
+    #### 5-fold cross-validation (split by donor) ####
+    donor.grp <- setNames(sample(rep(1:n.xval, length.out = length(donors))), donors)
+    xval.grps <- donor.grp[grp]
+    s2.xval <- numeric()
+    for (i.xval in 1:n.xval) {
+      train <- xval.grps != i.xval
+      fit   <- lmFit(expr[, train], design.matrix[train, ])   # 44K models on training set
+      best.gene <- rownames(topTable(eBayes(fit), "age", number = 1))
+      all.best.xval.genes <- c(all.best.xval.genes, best.gene)
+      tmp.df  <- data.frame(G = expr[best.gene, ], Age = y)
+      lm.xval <- lm(Age ~ G, tmp.df[train, ])                    # refit with the best gene
+      s2.xval <- c(s2.xval, (predict(lm.xval, tmp.df[!train, ]) - tmp.df$Age[!train])^2)
+    }
+    s2.xval.all <- c(s2.xval.all, s2.xval)
+    mse.xval[i.sim] <- mean(s2.xval)
+
+    #### One bootstrap sample (resample donors with replacement) ####
+    boot.donors <- sample(donors, replace = TRUE)
+    train.idx <- unlist(lapply(boot.donors, function(d) which(grp == d)))
+    test.idx  <- which(!grp %in% boot.donors)                     # out-of-bag donors
+    fit <- lmFit(expr[, train.idx], design.matrix[train.idx, ])
+    best.gene <- rownames(topTable(eBayes(fit), "age", number = 1))
+    all.best.boot.genes <- c(all.best.boot.genes, best.gene)
+    tmp.df  <- data.frame(G = expr[best.gene, ], Age = y)
+    lm.boot <- lm(Age ~ G, tmp.df[train.idx, ])
+    s2.boot <- (predict(lm.boot, tmp.df[test.idx, ]) - tmp.df$Age[test.idx])^2
+    s2.boot.all <- c(s2.boot.all, s2.boot)
+    mse.boot[i.sim] <- mean(s2.boot)
+  }
+  list(xval.genes = all.best.xval.genes, boot.genes = all.best.boot.genes,
+       mse.xval = mse.xval, mse.boot = mse.boot, s2.xval = s2.xval.all, s2.boot = s2.boot.all)
+}
+
+set.seed(50)
+res50 <- run.q4(n.sim = 50)
+
+#### Step 5: Top 5 genes chosen most often ####
+top5 <- function(g) {
+  tab <- head(sort(table(g), decreasing = TRUE), 5)
+  data.frame(probe = names(tab), symbol = unname(symbol[names(tab)]),
+             times = as.vector(tab), percent = round(100 * as.vector(tab) / length(g), 1))
+}
+top5.xval50 <- top5(res50$xval.genes); top5.xval50     # out of 250 CV folds
+top5.boot50 <- top5(res50$boot.genes); top5.boot50     # out of 50 bootstrap samples
+c(CV.distinct = length(unique(res50$xval.genes)), boot.distinct = length(unique(res50$boot.genes)))
+
+#### Step 6: Prediction error ####
+mse.tab <- rbind("5-fold CV (50 reruns)"       = c(mean = mean(res50$mse.xval), sd = sd(res50$mse.xval)),
+                 "Bootstrap (50 samples)"      = c(mean = mean(res50$mse.boot), sd = sd(res50$mse.boot)),
+                 "Predict mean age (variance)" = c(mean = var(age), sd = NA))
+round(mse.tab, 1)
+sqrt(mean(res50$mse.xval))                       # typical error in years
+
+#### Step 7: Plots ####
+{
+  op <- par(mfrow = c(1, 2), mar = c(5, 4.5, 4, 1))
+  boxplot(list("5-fold CV" = res50$mse.xval, "Bootstrap" = res50$mse.boot),
+          col = c("salmon", "plum"), las = 1, ylab = "MSE (years²)",
+          ylim = range(c(res50$mse.xval, res50$mse.boot, var(age))),
+          main = "Prediction error, n = 50")
+  abline(h = var(age), lty = 2, col = "firebrick")
+  mtext("dashed line = MSE of predicting the mean age", side = 3, line = 0.2,
+        cex = 0.65, col = "firebrick")
+  tab <- rbind(CV   = 100 * table(factor(res50$xval.genes, levels = top5.xval50$probe)) / length(res50$xval.genes),
+               Boot = 100 * table(factor(res50$boot.genes, levels = top5.xval50$probe)) / length(res50$boot.genes))
+  colnames(tab) <- paste0(top5.xval50$probe, "\n(", top5.xval50$symbol, ")")
+  par(mar = c(5, 7, 4, 1))
+  barplot(tab[, 5:1], beside = TRUE, horiz = TRUE, las = 1, cex.names = 0.6,
+          col = c("salmon", "plum"), xlab = "% of selections", main = "Top 5 genes (CV)")
+  legend("bottomright", bty = "n", fill = c("salmon", "plum"),
+         legend = c("CV folds", "Bootstrap samples"), cex = 0.75)
+  par(op)
+}
+
+```
+
+#### Question 4b: How the code works
+
+1. **Data:** The chunk loads the GSE11882 table saved in HW6 (Question 7): 44,134 GPL570 probes × 173 brain samples from 57 donors, with donor age (20–99) as the continuous outcome. The donor ID comes from the `characteristics_ch1` column. Most donors contributed 4 samples, one per brain region.
+2. **Normalization:** The saved values are on the raw scale, so they are log2-transformed. The top boxplot shows that the samples' distributions differ, and a regression shows that sample medians drift with age (p = 4 × 10⁻⁷), as found in HW6. `normalizeBetweenArrays(method = "quantile")` then gives every sample the same distribution (bottom boxplot).
+3. **Gene ranking:** The approach is the same as Question 2a. `lmFit()` with a design matrix of an intercept plus age fits all 44K probes at once, and `topTable(eBayes(fit), "age", number = 1)` returns the probe most significantly associated with age.
+4. **`run.q4(n.sim)`:** Each simulation does two things:
+   - **5-fold CV:** Donors are split into 5 groups, and all of a donor's samples go to the same group. For each fold, the best gene is selected on the training samples only and saved to `all.best.xval.genes`. The model `lm(Age ~ G)` is refit on that gene, and the squared errors on the held-out fold are saved.
+   - **One bootstrap sample:** Donors are resampled with replacement, the best gene is selected and saved to `all.best.boot.genes`, and the model is tested on the out-of-bag donors.
+
+   Keeping a donor's samples together stops the model from being tested on another brain region of a donor it was trained on (the "related samples" issue from Q4a). Wrapping the loops in a function lets part (c) rerun them with 250 simulations.
+5. **Results:** `top5()` returns the 5 genes chosen most often, with their gene symbols. The MSEs are compared with `var(age)`, the error of predicting the mean age for everyone.
+6. **Plots:** The first figure shows the normalization boxplots. The second shows the per-run MSE (left) and how often the top 5 CV genes were selected (right).
+
+#### Question 4b: Interpretation
+
+**Normalization.** Before normalization, the samples' distributions differ (some arrays are much wider). After quantile normalization they are identical.
+
+**Top 5 genes (n = 50).**
+
+| Rank | CV (250 folds) | Bootstrap (50 samples) |
+|---|---|---|
+| 1 | RHOQ (212120_at), 30.0% | RHOQ, 18% |
+| 2 | MS4A6A (219666_at), 16.4% | MS4A6A, 12% |
+| 3 | FKBP5 (224856_at), 14.8% | FKBP5, 12% |
+| 4 | ITGB4 (204990_s_at), 9.2% | SERPINB9, 6% |
+| 5 | ITGB4 (204989_s_at), 8.4% | S100A8, 4% |
+
+**RHOQ** is the best predictor of age by both methods, and it is also the top gene on the full data. CV and the bootstrap agree on the top three genes. Two of the CV top five are probes for the same gene (ITGB4), which supports a real signal. No gene wins every time, because the top genes have similar p-values.
+
+**Prediction error.** The CV MSE is 544, versus 636 for predicting the mean age, so the best gene cuts the error by about 14%. A typical error is still about 23 years (the square root of the MSE, printed by `sqrt(mean(res50$mse.xval))`), so one gene is only a rough predictor of age. The bootstrap has a similar average (546) but much more spread, because each bootstrap MSE comes from a single resample.
+
+### Part c
+
+Repeat the analysis in part (b), but instead of running the simulation 50 times, run it 250 times (or more), and compare the results of the top most frequently identified genes and the mean squared error estimates using a boxplot. Discuss the effect of an outlier in these results, as well as any differences arising from sample normalization.
+
+```{r Q4c, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5, fig.width=8, results='show', cache=FALSE}
+
+#### Question 4c: 250 simulations vs 50; effect of an outlier and of normalization ####
+# Uses exprNorm, exprLog, age, donor, symbol, run.q4(), top5() and res50 from part (b)
+
+#### Step 1: Rerun the whole analysis with 250 simulations ####
+set.seed(250)
+res250 <- run.q4(n.sim = 250)
+top5.xval250 <- top5(res250$xval.genes); top5.xval250    # out of 1,250 CV folds
+top5.boot250 <- top5(res250$boot.genes); top5.boot250    # out of 250 bootstrap samples
+
+#### Step 2: Outlier: the array least like the others ####
+med.cor <- apply(cor(exprNorm), 2, median)       # each array's median correlation with the rest
+summary(med.cor)
+out.i <- which.min(med.cor)
+c(sample = colnames(exprNorm)[out.i], donor = donor[out.i], age = age[out.i],
+  region = Meta[["brain region:ch1"]][out.i], median.cor = round(med.cor[out.i], 3))
+keep <- seq_along(age) != out.i
+set.seed(51)
+res.noout <- run.q4(n.sim = 50, expr = exprNorm[, keep], y = age[keep], grp = donor[keep])
+
+#### Step 3: Normalization: same analysis on log2 data without quantile normalization ####
+set.seed(52)
+res.lognorm <- run.q4(n.sim = 50, expr = exprLog)
+
+#### Step 4: Compare MSE and top genes ####
+mse.4c <- list("CV\nn=50" = res50$mse.xval, "CV\nn=250" = res250$mse.xval,
+               "Boot\nn=50" = res50$mse.boot, "Boot\nn=250" = res250$mse.boot,
+               "CV\nno\noutlier" = res.noout$mse.xval, "CV\nnot\nnormalized" = res.lognorm$mse.xval)
+mse.sum <- t(sapply(mse.4c, function(m) c(mean = mean(m), sd = sd(m), median = median(m))))
+rownames(mse.sum) <- gsub("\n", " ", rownames(mse.sum)); round(mse.sum, 1)
+var(age)                                          # MSE of predicting the mean age
+top5(res.noout$xval.genes)
+top5(res.lognorm$xval.genes)
+
+#### Step 5: Plots ####
+{
+  op <- par(mfrow = c(1, 2), mar = c(5.5, 4.5, 4, 1))
+  # (left) MSE for every version of the analysis
+  boxplot(mse.4c, col = c("salmon", "tomato3", "plum", "orchid4", "khaki", "grey70"),
+          las = 1, xaxt = "n", ylab = "MSE (years²)", main = "Prediction error")
+  axis(1, at = seq_along(mse.4c), labels = FALSE)
+  mtext(names(mse.4c), side = 1, at = seq_along(mse.4c), padj = 1, line = 0.6, cex = 0.6)
+  abline(h = var(age), lty = 2, col = "firebrick")
+  mtext("dashed line = MSE of predicting the mean age", side = 3, line = 0.2,
+        cex = 0.65, col = "firebrick")
+  # (right) how often the top genes were chosen in CV, 50 vs 250 simulations
+  genes <- union(top5.xval250$probe, top5.xval50$probe)
+  pct <- rbind("n = 50"  = 100 * table(factor(res50$xval.genes,  levels = genes)) / length(res50$xval.genes),
+               "n = 250" = 100 * table(factor(res250$xval.genes, levels = genes)) / length(res250$xval.genes))
+  colnames(pct) <- paste0(genes, "\n(", symbol[genes], ")")
+  par(mar = c(5, 7, 4, 1))
+  barplot(pct[, ncol(pct):1], beside = TRUE, horiz = TRUE, las = 1, cex.names = 0.6,
+          col = c("salmon", "tomato3"), xlab = "% of CV selections",
+          main = "Top CV genes: 50 vs 250")
+  legend("bottomright", bty = "n", fill = c("salmon", "tomato3"),
+         legend = c("50 simulations", "250 simulations"), cex = 0.75)
+  par(op)
+}
+
+```
+
+#### Question 4c: How the code works
+
+1. **250 simulations:** `run.q4(n.sim = 250)` repeats part (b), giving 250 CV reruns (1,250 folds) and 250 bootstrap samples. `top5()` lists the most frequently chosen genes again.
+2. **Outlier:** `cor(exprNorm)` correlates every array with every other array. The array with the lowest median correlation (GSM300287, median r = 0.12 versus about 0.42 for a typical array) is the one least like the rest. CV is rerun 50 times without it.
+3. **Normalization:** `run.q4(50, expr = exprLog)` reruns CV on log2 data *without* quantile normalization.
+4. `run.q4()` takes the expression matrix, outcome and donor IDs as arguments, so steps 2 and 3 only swap the inputs. Everything else is identical.
+5. **Plots:** The left panel compares the MSE for every version (50 vs 250 simulations, CV vs bootstrap, without the outlier, without normalization). The right panel compares how often the top CV genes were chosen with 50 vs 250 simulations.
+
+#### Question 4c: Interpretation
+
+| Version | Mean MSE | SD |
+|---|---|---|
+| CV, n = 50 | 543.9 | 38.1 |
+| CV, n = 250 | 544.2 | 41.6 |
+| Bootstrap, n = 50 | 546.1 | 126.9 |
+| Bootstrap, n = 250 | 556.0 | 118.4 |
+| CV without the outlier array | 542.6 | 34.8 |
+| CV without normalization | 550.9 | 52.4 |
+| Predicting the mean age | 635.6 | — |
+
+**50 vs 250 simulations.** The results barely change. The top 5 genes are the same, in the same order (RHOQ, MS4A6A, FKBP5 and two ITGB4 probes), and the CV MSE is about 544 both times. More simulations give a fuller picture of the spread but don't change the answer, so 50 was already enough.
+
+**Outlier.** Removing the most unusual array (GSM300287) hardly matters (MSE 544 → 543, RHOQ still on top). After normalization, one odd array out of 173 has little influence. The few bootstrap MSEs near 1,000 are outlier *runs*: each bootstrap MSE comes from one resample, so an unlucky draw can give a poor model.
+
+**Normalization.** This makes the biggest difference. Without quantile normalization, the error is higher and more variable (551 ± 52), and different genes win: FKBP5 and C4A move to the top, and RHOQ drops from about 30% to 9%. Before normalization, overall array intensity drifts with age, so some genes look age-related because of array artifacts. Normalizing removes that.
+
+### Part d
+
+Using a binary or categorical grouping variable already present in your GEO dataset’s sample metadata, for example treatment versus control or disease versus normal, or, if no such variable exists, one you construct yourself by splitting the continuous variable used in parts (b) and (c) at its median, fit a penalized logistic regression with cv.glmnet(..., family="binomial"). Report the cross-validated AUC, plot the ROC curve, and identify the optimal classification threshold using the Youden index. Compare the genes selected by this penalized classification model to the genes identified in part (b), and discuss whether the features that best predict the continuous outcome also best discriminate the binary grouping.
+
+```{r Q4d, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5, fig.width=8, results='show', cache=FALSE}
+
+#### Question 4d: Penalized logistic regression for sex (GSE11882) ####
+# Uses exprNorm, age, donor, Meta, symbol, top5.xval50 and design.matrix from part (b)
+library(glmnet)
+
+#### Step 1: Binary grouping already in the metadata: sex ####
+sex <- factor(Meta[["gender:ch1"]])
+table(sex)
+y.sex <- as.integer(sex == "male")               # 1 = male, 0 = female
+X.sex <- t(exprNorm)                             # 173 samples x 44,134 probes
+
+#### Step 2: Elastic-net logistic regression, lambda chosen by CV AUC ####
+# Folds are made by donor so a donor's brain regions are never split between training and test
+set.seed(4)
+donor.fold <- setNames(sample(rep(1:5, length.out = length(unique(donor)))), unique(donor))
+foldid <- donor.fold[donor]
+cv.sex <- cv.glmnet(X.sex, y.sex, family = "binomial", alpha = 0.5,
+                    foldid = foldid, type.measure = "auc", keep = TRUE)
+cv.auc <- max(cv.sex$cvm)                        # cross-validated AUC at lambda.min
+c(lambda.min = cv.sex$lambda.min, cv.AUC = cv.auc)
+
+#### Step 3: ROC curve from the out-of-fold predictions ####
+# keep = TRUE stores each sample's prediction from the model that did NOT see it
+# (fit.preval is on the log-odds scale; plogis() turns it into a probability)
+p.oof <- plogis(cv.sex$fit.preval[, which(cv.sex$lambda == cv.sex$lambda.min)])
+thr  <- sort(unique(c(-Inf, p.oof, Inf)), decreasing = TRUE)
+sens <- sapply(thr, function(t) mean(p.oof[y.sex == 1] >= t))   # true-positive rate
+spec <- sapply(thr, function(t) mean(p.oof[y.sex == 0] <  t))   # true-negative rate
+auc.oof <- sum(diff(1 - spec) * (head(sens, -1) + tail(sens, -1)) / 2)   # trapezoid rule
+youden  <- sens + spec - 1                       # Youden index J
+best    <- which.max(youden)
+c(AUC.out.of.fold = auc.oof, threshold = thr[best], sensitivity = sens[best],
+  specificity = spec[best], J = youden[best])
+
+#### Step 4: Genes selected by the classifier vs genes from part (b) ####
+b <- coef(cv.sex, s = "lambda.min")[-1, 1]
+sel <- sort(b[b != 0], decreasing = TRUE)
+length(sel)                                      # number of genes kept
+data.frame(probe = names(sel), symbol = symbol[names(sel)], coef = round(sel, 3))
+intersect(names(sel), top5.xval50$probe)         # overlap with the part (b) top 5
+# How strongly are the part (b) age genes associated with sex?
+tt.sex <- topTable(eBayes(lmFit(exprNorm, cbind(1, male = y.sex))), "male", number = Inf)
+data.frame(probe = top5.xval50$probe, symbol = top5.xval50$symbol,
+           rank.for.sex = match(top5.xval50$probe, rownames(tt.sex)),
+           p.sex = signif(tt.sex[top5.xval50$probe, "P.Value"], 2))
+
+#### Step 5: Why is the AUC not 1? Check the classic sex genes ####
+xist   <- exprNorm["221728_x_at", ]              # XIST: expressed only in females
+rps4y1 <- exprNorm["201909_at", ]                # RPS4Y1: on the Y chromosome, males only
+wrong  <- which((p.oof > thr[best]) != (y.sex == 1))   # misclassified at the Youden threshold
+data.frame(sample = colnames(exprNorm)[wrong], donor = donor[wrong], recorded.sex = sex[wrong],
+           XIST = round(xist[wrong], 1), RPS4Y1 = round(rps4y1[wrong], 1))
+
+#### Step 6: Plots ####
+{
+  op <- par(mfrow = c(1, 2), mar = c(5, 4.5, 4, 1))
+  # (left) ROC curve with the Youden-optimal point
+  plot(1 - spec, sens, type = "s", lwd = 2, col = "steelblue", xlim = c(0, 1), ylim = c(0, 1),
+       xlab = "False positive rate (1 - specificity)", ylab = "True positive rate (sensitivity)",
+       main = paste0("ROC for sex, CV AUC = ", round(cv.auc, 3)))
+  abline(0, 1, lty = 2, col = "grey")
+  points(1 - spec[best], sens[best], pch = 19, cex = 1.4, col = "firebrick")
+  legend("bottomright", bty = "n", pch = 19, col = "firebrick", cex = 0.75,
+         legend = paste0("Youden optimum (p > ", round(thr[best], 2), ")"))
+  # (right) XIST vs RPS4Y1, colored by recorded sex; circled = misclassified by the model
+  plot(xist, rps4y1, pch = 19, col = adjustcolor(c("orchid4", "steelblue")[sex], 0.7), las = 1,
+       xlab = "XIST (female gene)", ylab = "RPS4Y1 (Y-chromosome gene)",
+       main = "Sex genes vs recorded sex")
+  points(xist[wrong], rps4y1[wrong], cex = 2, lwd = 1.5, col = "firebrick")
+  legend("bottomleft", bty = "n", cex = 0.7, pch = c(19, 19, 1), pt.cex = c(1, 1, 1.6),
+         col = c("orchid4", "steelblue", "firebrick"),
+         legend = c("recorded female", "recorded male", "misclassified"))
+  par(op)
+}
+
+```
+
+#### Question 4d: How the code works
+
+1. **Grouping variable:** GSE11882's metadata already has a binary variable, `gender:ch1` (82 female, 91 male), so the question's median-split fallback is not needed. Sex is coded 1 = male, 0 = female. The predictors are all 44,134 quantile-normalized probes from part (b).
+2. **Penalized logistic regression:** `cv.glmnet(..., family = "binomial", alpha = 0.5, type.measure = "auc")` fits an elastic-net logistic model and picks `lambda` by 5-fold cross-validated AUC, as in the Notes. The folds are assigned by donor (`foldid`) so that a donor's brain regions are never split between training and test. `max(cv.sex$cvm)` is the cross-validated AUC.
+3. **ROC and Youden index:** `keep = TRUE` saves each sample's *out-of-fold* prediction, made by the model that did not see that sample. glmnet stores these on the log-odds scale, so `plogis()` converts them to probabilities. The code steps through every threshold, computes sensitivity and specificity, and draws the ROC curve. The Youden index (`youden` in the code) picks the threshold that best balances sensitivity and specificity. The `pROC` package used in the Notes is not installed, so the ROC curve is computed directly.
+4. **Comparing genes:** The code lists the probes with nonzero coefficients and intersects them with the part (b) top 5. It then ranks every probe for sex with limma, to see where the age genes fall.
+5. **Check of misclassified samples:** It compares XIST (expressed only in females) and RPS4Y1 (a Y-chromosome gene, males only) for the samples the model gets wrong.
+6. **Plots:** The left panel shows the ROC curve with the Youden point. The right panel plots XIST against RPS4Y1, colored by recorded sex, with misclassified samples circled.
+
+#### Question 4d: Interpretation
+
+| Result | Value |
+|---|---|
+| Cross-validated AUC | **0.977** |
+| Youden-optimal threshold | P(male) > 0.88 |
+| Sensitivity / specificity | 0.956 / 0.963 |
+| Genes kept | 94 |
+
+**The classifier works very well.** It picks the textbook sex genes: Y-chromosome genes (UTY, ZFY, KDM5D, DDX3Y, RPS4Y1) that are higher in males, and XIST and TSIX, which are higher in females.
+
+**Why the AUC is not 1.** Eight samples are misclassified, and 7 of them sit in the *other* sex's cluster in the right panel. Their sex genes don't match their recorded sex, so they are probably labeling errors or sample mix-ups in GEO, not model mistakes. One of them is GSM300287, the outlier array from part (c).
+
+**Age genes vs sex genes.** None of the part (b) top 5 age genes were selected. For sex, RHOQ ranks 31,283th (p = 0.57), and only FKBP5 shows even a weak link (rank 308). **The genes that best predict age do not discriminate sex.** The two outcomes reflect different biology, so features have to be chosen separately for each one.
+
