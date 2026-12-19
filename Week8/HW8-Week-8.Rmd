@@ -1,7 +1,6 @@
 ---
-title: "RBIF-111 Week 7 Assignment"
-subtitle: "Topic: TBD"
-author: "Your Name"
+title: "RBIF-111 Week 8 Assignment"
+author: "Coddie Curry"
 date: "`r Sys.Date()`"
 output:
   html_document:
@@ -11,35 +10,1469 @@ output:
     theme: flatly
 ---
 
-```{r setup, include=FALSE}
-knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+# Overview
+
+Develop practical experience applying this week’s advanced modeling toolkit, mixed-effects models and GEE, GAM covariate adjustment, causal inference for observational data, multiple imputation, ROC analysis, random-effects meta-analysis, and nonlinear mixed-effects modeling, to real biomedical data rather than to simulated examples. Every question in this homework works with a real dataset. Questions 1 and 2 use tables from the course’s DuckDB/Parquet repository built in Week 1 Part 3 (MIMIC-III, NHANES, UCI, and ClinVar are all already available there; you are welcome to add a source of your own, following the same process used to build the repository). Question 3 uses datasets downloaded from GEO with GEODataDownload(). Question 4 lets you choose either source, whichever actually contains a real dose- or time-response relationship you can fit. All questions must include a plot of the results, an interpretation of the results, a description of the code, and a description of how the code works, for full credit.
+
+## Question 1
+
+> **Note on running code in RStudio:** several plots in this homework are built from more than one command (for example `forest()` followed by `text()` and `title()`, or `par(mfrow = ...)` followed by several plots). Those blocks are marked in the code with `# >>> RUN TOGETHER`. Highlight all of the marked lines before pressing **Cmd+Enter**, or run the whole chunk with **Cmd+Shift+Enter**. Knitting runs everything in order, so this only matters when running lines by hand.
+
+Mixed-effects models, GEE, and GAM covariate adjustment on repeated-measures clinical data.
+
+Query a table from the repository that contains repeated measurements on the same subjects over time, for example a lab value or vital sign recorded at multiple ICU time points per patient in MIMIC-III. Use DBI::dbListTables()/DESCRIBE to confirm the table’s structure before proceeding, exactly as demonstrated in the Week 1 Part 3 notes.
+
+### Part a
+
+Fit a linear mixed-effects model of the repeated measurement against time, with a random intercept (and random slope, if the data supports it) per subject, following the structure of the longitudinal example in this week’s Notes.
+
+**Data choice.** I used **serum creatinine**, a kidney-function blood test (MIMIC-III `itemid` 50912), from `MIMICIII_DEMO_LABEVENTS`. ICU patients have it drawn many times, so each patient has repeated measurements over time. Time is measured in **ICU days** (day 0 = first 24 hours in the ICU). I compared patients who **died in the hospital** with those who **survived** (`hospital_expire_flag` in `MIMICIII_DEMO_ADMISSIONS`). The question is: *does creatinine change differently over time in patients who die?* The group is defined by what happened at the end of the stay, so the results show an association, not a cause.
+
+```{r Q1a, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5, fig.width=9, results='show', cache=FALSE}
+
+#### Connect to the DuckDB repository built in Week 1 ####
+##########################################################
+# Knitting runs in a fresh R session, so the connection is opened here.
+library(repoquet)
+
+repo_dir <- path.expand("~/repoquet_quick_example")   # same repository as Weeks 1-2
+cfg   <- load_repository_config(file.path(repo_dir, "repository_config.R"))
+paths <- RepositoryInitialize(cfg$FormattedDBPath)
+
+TempDirPath <- file.path(cfg$FormattedDBPath, "duckdb_temp")
+con <- open_duckdb(FormattedDBPath = cfg$FormattedDBPath, DBName = cfg$DBName,
+                   TempDirPath = TempDirPath, GB = cfg$DuckDB_GB, ReadOnly = FALSE)
+
+#### Add the MIMIC-III demo tables Q1 needs, if the repository lacks them ####
+##############################################################################
+# The "quick" profile holds MIMIC-III demo ADMISSIONS, ICUSTAYS and PATIENTS
+# but not LABEVENTS, the table with repeated lab values. The open-access demo
+# release (PhysioNet, ODbL) is the source the "comprehensive" profile uses.
+# Any missing table is downloaded into the repository's SourceCache, checked
+# against its MD5 checksum, and registered as a DuckDB view under the
+# repository's naming scheme (MIMICIII_DEMO_<TABLE>).
+mimic.url <- "https://physionet.org/files/mimiciii-demo/1.4/"
+mimic.md5 <- c(ADMISSIONS = "0fd40c0c6237fa3a40bcffb68f107806",
+               ICUSTAYS   = "d6e22e342c7b3b76f477be7b79bf7435",
+               LABEVENTS  = "c943e8423cb797cc47a3a7585d2eb135",
+               PATIENTS   = "625e87851c5c1bdf19736b414e29e6f8")
+cache.dir <- file.path(cfg$FormattedDBPath, "SourceCache", "MIMICIII_DEMO")
+dir.create(cache.dir, recursive = TRUE, showWarnings = FALSE)
+
+for (tb in names(mimic.md5)) {
+  view.name <- paste0("MIMICIII_DEMO_", tb)
+  if (view.name %in% DBI::dbListTables(con)) next          # already in the repository
+  csv <- file.path(cache.dir, paste0(tb, ".csv"))
+  if (!file.exists(csv))
+    download.file(paste0(mimic.url, tb, ".csv?download="), csv, mode = "wb", quiet = TRUE)
+  stopifnot(unname(tools::md5sum(csv)) == mimic.md5[[tb]])  # file is intact
+  DBI::dbExecute(con, sprintf("CREATE OR REPLACE VIEW \"%s\" AS SELECT * FROM read_csv_auto('%s')",
+                              view.name, normalizePath(csv)))
+}
+
+#### Confirm the table structure (as in Week 1 Part 3) ####
+###########################################################
+q1.tables <- paste0("MIMICIII_DEMO_", c("LABEVENTS", "ICUSTAYS", "ADMISSIONS", "PATIENTS"))
+q1.tables %in% DBI::dbListTables(con)                      # all four should be TRUE
+for (tb in q1.tables) {
+  cat("\n---", tb, "---\n")
+  print(DBI::dbGetQuery(con, sprintf('DESCRIBE "%s"', tb))[, c("column_name", "column_type")])
+}
+# Repeated measurements: how many creatinine values does each ICU patient have?
+DBI::dbGetQuery(con, '
+  SELECT COUNT(*) AS n_values, COUNT(DISTINCT subject_id) AS n_patients,
+         ROUND(COUNT(*) * 1.0 / COUNT(DISTINCT subject_id), 1) AS values_per_patient
+  FROM "MIMICIII_DEMO_LABEVENTS"
+  WHERE CAST(itemid AS INTEGER) = 50912')
+
+#### Build the repeated-measures dataset with one SQL query ####
+################################################################
+# One row per patient per ICU day: the mean serum creatinine (itemid 50912)
+# drawn that day. First ICU stay per patient, ICU days 0-9
+# (day 0 = first 24 h after ICU admission).
+q1.sql <- '
+WITH first_icu AS (
+  SELECT CAST(subject_id AS BIGINT) AS subject_id, CAST(hadm_id AS BIGINT) AS hadm_id,
+         CAST(intime AS TIMESTAMP) AS intime, CAST(outtime AS TIMESTAMP) AS outtime,
+         ROW_NUMBER() OVER (PARTITION BY subject_id ORDER BY CAST(intime AS TIMESTAMP)) AS stay_rank
+  FROM "MIMICIII_DEMO_ICUSTAYS"
+)
+SELECT f.subject_id,
+       FLOOR(date_diff(\'minute\', f.intime, CAST(l.charttime AS TIMESTAMP)) / 1440.0) AS day,
+       AVG(CAST(l.valuenum AS DOUBLE))                         AS creatinine,
+       COUNT(*)                                                AS n_draws,
+       ANY_VALUE(CAST(a.hospital_expire_flag AS INTEGER))      AS died,
+       ANY_VALUE(p.gender)                                     AS gender,
+       ANY_VALUE(date_diff(\'day\', CAST(p.dob AS TIMESTAMP),
+                           CAST(a.admittime AS TIMESTAMP)) / 365.25) AS age_raw
+FROM first_icu f
+JOIN "MIMICIII_DEMO_LABEVENTS"  l ON CAST(l.hadm_id AS BIGINT) = f.hadm_id
+     AND CAST(l.charttime AS TIMESTAMP) BETWEEN f.intime AND f.outtime
+JOIN "MIMICIII_DEMO_ADMISSIONS" a ON CAST(a.hadm_id AS BIGINT) = f.hadm_id
+JOIN "MIMICIII_DEMO_PATIENTS"   p ON CAST(p.subject_id AS BIGINT) = f.subject_id
+WHERE f.stay_rank = 1
+  AND CAST(l.itemid AS INTEGER) = 50912                -- serum creatinine, mg/dL
+  AND CAST(l.valuenum AS DOUBLE) > 0
+  AND CAST(l.valuenum AS DOUBLE) <= 20                 -- drops one impossible entry (138 mg/dL)
+GROUP BY f.subject_id, day
+HAVING day BETWEEN 0 AND 9
+ORDER BY f.subject_id, day'
+
+cr <- DBI::dbGetQuery(con, q1.sql)
+names(cr) <- tolower(names(cr))
+
+# Tidy the columns (as.numeric() also handles integer64 coming back from DuckDB)
+cr$subject_id <- as.numeric(cr$subject_id)
+cr$day        <- as.numeric(cr$day)
+cr$creatinine <- as.numeric(cr$creatinine)
+cr$log2cr     <- log2(cr$creatinine)        # creatinine is right-skewed: model it on the log2 scale
+cr$died       <- factor(as.integer(cr$died), levels = c(0, 1), labels = c("Survived", "Died"))
+cr$gender     <- factor(cr$gender)
+# MIMIC shifts the birth date of patients over 89 so they appear ~300 years old;
+# recode those to 90, the usual convention.
+cr$age        <- pmin(as.numeric(cr$age_raw), 90)
+
+# A trajectory needs at least 2 time points: keep patients with >= 2 ICU days
+n.days  <- table(cr$subject_id)
+cr      <- cr[cr$subject_id %in% as.numeric(names(n.days)[n.days >= 2]), ]
+cr$subject <- factor(cr$subject_id)
+cr      <- cr[order(cr$subject_id, cr$day), ]   # sorted by patient (gee needs this in part b)
+
+cat("Patients:", nlevels(cr$subject), "| patient-days:", nrow(cr), "\n")
+table(Outcome = cr$died[!duplicated(cr$subject)])
+summary(as.vector(table(cr$subject)))           # ICU days of data per patient
+head(cr[, c("subject_id", "day", "creatinine", "n_draws", "died", "gender", "age")])
+
+#### Fit the linear mixed-effects models ####
+#############################################
+library(lme4)
+
+# (1) random intercept only: each patient has their own baseline creatinine
+lme.ri <- lmer(log2cr ~ day * died + (1 | subject), data = cr, REML = TRUE)
+
+# (2) random intercept + random slope: each patient also has their own rate of change
+lme.rs <- lmer(log2cr ~ day * died + (1 + day | subject), data = cr, REML = TRUE)
+
+# Does the data support the random slope? Same fixed effects, so compare the
+# REML fits directly (refit = FALSE). The p-value is conservative because the
+# slope variance is tested at its boundary (0).
+anova(lme.ri, lme.rs, refit = FALSE)
+isSingular(lme.rs)          # FALSE = the random-slope variance is estimable
+
+lme.fit <- lme.rs           # random slope is supported (lower AIC, LRT p < 0.001)
+summary(lme.fit)
+
+# Fixed effects with 95% Wald CIs; slopes back-transformed to % change per day
+lme.coef <- cbind(Estimate = fixef(lme.fit),
+                  confint(lme.fit, parm = "beta_", method = "Wald"))
+round(lme.coef, 4)
+slope.surv <- fixef(lme.fit)["day"]
+slope.died <- fixef(lme.fit)["day"] + fixef(lme.fit)["day:diedDied"]
+cat(sprintf("Creatinine change per ICU day, survivors:     %+.1f%%\n", 100 * (2^slope.surv - 1)))
+cat(sprintf("Creatinine change per ICU day, non-survivors: %+.1f%%\n", 100 * (2^slope.died - 1)))
+
+# Patient-level (BLUP) intercepts and slopes: how much patients vary
+blup <- coef(lme.fit)$subject
+summary(blup$day)
+
+#### Plot: individual trajectories + mixed-model population lines ####
+######################################################################
+# >>> RUN TOGETHER: this plot is built by several commands. Highlight every line
+# >>> from here down to the end of the ggplot(...) call and press Cmd+Enter (or run the whole chunk
+# >>> with Cmd+Shift+Enter). Running one line at a time gives errors or a blank/partial plot.
+library(ggplot2)
+pred.grid <- expand.grid(day = 0:9, died = factor(c("Survived", "Died"),
+                                                  levels = c("Survived", "Died")))
+pred.grid$log2cr <- predict(lme.fit, newdata = pred.grid, re.form = NA)  # fixed effects only
+
+ggplot(cr, aes(x = day, y = log2cr, group = subject, color = died)) +
+  geom_line(alpha = 0.35) + geom_point(alpha = 0.35, size = 0.9) +
+  geom_line(data = pred.grid, aes(x = day, y = log2cr, group = died),
+            linewidth = 1.6, inherit.aes = FALSE, color = "black") +
+  geom_line(data = pred.grid, aes(x = day, y = log2cr, group = died, color = died),
+            linewidth = 1.1, inherit.aes = FALSE) +
+  scale_color_manual(values = c(Survived = "steelblue", Died = "tomato")) +
+  scale_x_continuous(breaks = 0:9) +
+  labs(title = "Daily serum creatinine over the first ICU stay (MIMIC-III demo)",
+       subtitle = "Thin lines: individual patients | thick lines: mixed-model population fit",
+       x = "ICU day", y = "log2 creatinine (mg/dL)", color = "Hospital outcome") +
+  theme_minimal()
+
 ```
 
-## Overview
+**What the code does.** It connects to the course DuckDB repository, checks the tables, pulls one creatinine value per patient per ICU day, fits two mixed-effects models, picks the better one, and plots the results.
 
-_Briefly describe the goal of this assignment and the methods used._
+**How it works.**
 
-## Data
+- **Connecting:** the repository is opened the same way as in earlier weeks. The quick repository does not include the lab table, so the loop downloads it from PhysioNet (the same open-access source the course uses), checks the file, and adds it under the usual name. `dbListTables()` and `DESCRIBE` confirm the tables and columns.
+- **SQL query:** keeps each patient's first ICU stay, keeps creatinine values drawn during that stay, turns each draw time into an ICU day, and averages same-day values. It also adds the death flag, sex and age. One impossible value (138 mg/dL, probably a typo) is removed.
+- **Cleaning in R:** creatinine is log2-transformed because it is skewed (a change of −1 means the value halved). Ages over 89 appear as about 300 in MIMIC, so they are set to 90. Patients with only one day are dropped. This leaves **62 patients (44 survived, 18 died) and 288 patient-days**.
+- **Models:** `lmer()` fits a model where each patient gets their own starting level (random intercept), and a second where each patient also gets their own rate of change (random slope). `anova()` compares them.
 
-```{r load-data}
-# Data for this week lives in the data/ folder next to this file, e.g.:
-# df <- read.csv("data/your_file.csv")
+**Interpretation.**
+
+- **The random slope is needed.** The model with random slopes fits much better (p = 0.0001; AIC 363 vs 377), so patients really do change at different rates.
+- **Survivors:** creatinine **drops about 4% per day** (`day` = −0.058, 95% CI −0.094 to −0.022). Their kidney function improves.
+- **Patients who died:** they start at about the **same level** (`diedDied` = 0.064, not significant), but their creatinine **stays flat** (about +0.8% per day). The difference in slopes is significant (`day:diedDied` = 0.069, CI 0.010 to 0.129).
+- **Differences between patients:** most of the variation (about 90%) is between patients, not from day to day. Patients' own slopes range from clearly falling to clearly rising.
+- **Plot:** thin lines are individual patients, thick lines are the model's average for each group. Both groups start at the same level, then survivors go down while patients who died stay flat.
+
+
+### Part b
+
+Fit a GEE model to the same data and compare the fixed-effect coefficients to the mixed-effects model from part (a). Explain, in your own words and grounded in what your two fits actually show, the difference between the population-averaged interpretation of the GEE coefficients and the subject-specific interpretation of the mixed-effects coefficients.
+
+
+```{r Q1b, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=4.5, fig.width=11, results='show', cache=FALSE}
+
+#### GEE on the same patient-day data ####
+##########################################
+library(gee)
+# gee needs a numeric cluster id and rows grouped by cluster (cr is already
+# sorted by patient, then day, in part a)
+cr$patient.num <- as.numeric(cr$subject)
+
+# Exchangeable working correlation: any two days from the same patient are
+# assumed equally correlated (the GEE counterpart of a random intercept)
+gee.ex <- gee(log2cr ~ day * died, id = patient.num, data = cr,
+              corstr = "exchangeable")
+# AR(1) working correlation: days closer together are more correlated
+gee.ar <- gee(log2cr ~ day * died, id = patient.num, data = cr,
+              corstr = "AR-M", Mv = 1)
+
+summary(gee.ex)$coefficients
+round(gee.ex$working.correlation[1:4, 1:4], 3)   # estimated within-patient correlation
+summary(gee.ar)$coefficients
+
+#### Compare the fixed effects: mixed model vs GEE ####
+#######################################################
+# Use robust (sandwich) SEs for GEE, model SEs for the mixed models
+get.tab <- function(est, se, model) {
+  data.frame(model = model, term = names(est), est = unname(est), se = unname(se),
+             lo = unname(est - 1.96 * se), hi = unname(est + 1.96 * se))
+}
+cmp <- rbind(
+  get.tab(fixef(lme.ri), sqrt(diag(vcov(lme.ri))), "LMM: random intercept"),
+  get.tab(fixef(lme.rs), sqrt(diag(vcov(lme.rs))), "LMM: random int + slope"),
+  get.tab(coef(gee.ex), summary(gee.ex)$coefficients[, "Robust S.E."], "GEE: exchangeable"),
+  get.tab(coef(gee.ar), summary(gee.ar)$coefficients[, "Robust S.E."], "GEE: AR(1)"))
+cmp$model <- factor(cmp$model, levels = unique(cmp$model))
+cmp.wide <- reshape(cmp[, c("model", "term", "est")], idvar = "term",
+                    timevar = "model", direction = "wide")
+names(cmp.wide) <- sub("^est\\.", "", names(cmp.wide))
+print(cmp.wide, digits = 3, row.names = FALSE)
+
+# Who stays in the ICU long enough to be measured on later days?
+# (the patients still being measured on later days are not a random subset)
+last.day <- tapply(cr$day, cr$subject, max)
+grp      <- cr$died[!duplicated(cr$subject)]
+aggregate(last.day ~ grp, FUN = function(x) c(mean = mean(x), n = length(x)))
+table(Outcome = grp, `Measured through day 9` = last.day[as.character(cr$subject[!duplicated(cr$subject)])] == 9)
+
+#### Plot: coefficient estimates with 95% CIs from each model ####
+##################################################################
+library(ggplot2)
+cmp$term <- factor(cmp$term, levels = c("(Intercept)", "day", "diedDied", "day:diedDied"),
+                   labels = c("Intercept\n(survivors, day 0)", "day\n(survivor slope)",
+                              "died\n(day-0 difference)", "day x died\n(slope difference)"))
+ggplot(cmp, aes(x = est, y = model, color = model)) +
+  geom_vline(xintercept = 0, linetype = 2, color = "gray50") +
+  geom_errorbar(aes(xmin = lo, xmax = hi), width = 0.25, orientation = "y") +
+  geom_point(size = 2.5) +
+  facet_wrap(~ term, scales = "free_x", nrow = 1) +
+  scale_color_manual(values = c("steelblue", "navy", "tomato", "darkred")) +
+  labs(title = "Fixed effects: subject-specific (LMM) vs population-averaged (GEE)",
+       x = "Estimate on log2 creatinine scale (95% CI)", y = NULL) +
+  theme_minimal() + theme(legend.position = "none")
+
 ```
 
-## Analysis
+**What the code does.** It fits GEE models to the same data with the same formula, compares their coefficients with the mixed models from part (a), and plots all coefficients with 95% confidence intervals.
 
-### Question 1
+**How it works.** `gee()` needs a numeric patient ID with each patient's rows together, so `patient.num` is created (the data are already sorted). Two correlation structures are tried. **Exchangeable** assumes all days from the same patient are equally related. **AR(1)** assumes days closer together are more related. GEE results use **robust standard errors**, which are still valid if the assumed correlation is wrong. The estimates from all four models are put into one table and one plot.
 
-```{r q1}
+**Results.**
+
+| Term | LMM (random intercept) | LMM (random slope) | GEE exchangeable | GEE AR(1) |
+|---|---|---|---|---|
+| day (survivor slope) | −0.071 | −0.058 | −0.071 | −0.052 |
+| died (difference at day 0) | 0.066 | 0.064 | 0.062 | 0.031 |
+| day × died (difference in slopes) | 0.067 | 0.069 | 0.065 | 0.052 |
+
+All four models tell the same story: survivors' creatinine falls by about 4–5% per day, patients who died stay flat, and the two groups start at the same level. The exchangeable GEE gives almost the same numbers as the random-intercept mixed model.
+
+**Population-averaged vs subject-specific.**
+
+- **Mixed model = subject-specific.** It describes **an individual patient**. `day:diedDied` = 0.069 means: for a given patient, being in the group that died changes their daily creatinine trend by +0.069 (log2 units) compared with a similar patient who survived.
+- **GEE = population-averaged.** It describes **group averages**. `day:diedDied` = 0.065 means: the average creatinine of all patients who died rises 0.065 per day faster than the average of all survivors. It says nothing about any one patient.
+- **Why the numbers are so close:** this is a linear model, and for linear models the average of all the individual patient lines is the same as the population line. So the two approaches estimate nearly the same thing here. With a logistic model (for example, predicting "high creatinine yes/no") the GEE coefficients would be smaller than the mixed-model ones, and the two would differ in value, not just in meaning.
+- **Why the random-slope model and AR(1) GEE differ a little:** patients leave the ICU when they get better or die, so later days include mostly the sickest patients (only 6 of 44 survivors are still measured on day 9). The two methods handle these missing later days differently. The mixed model is more reliable in this situation, while GEE's results depend more on which correlation structure is chosen.
+
+
+### Part c
+
+Using the same table, identify a continuous covariate (age is a natural choice if the table has it) that may have a nonlinear relationship with the outcome. Fit the covariate adjustment two ways, once as a linear term and once as a GAM smooth term, and use the estimated degrees of freedom and AIC to decide whether the smooth term is actually warranted for this covariate. Report how, if at all, the treatment or exposure effect of interest changes once the covariate is adjusted the better of the two ways.
+
+
+```{r Q1c, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5, fig.width=10, results='show', cache=FALSE}
+
+#### Covariate: age at admission ####
+#####################################
+library(mgcv)
+# Age is a patient-level covariate. Creatinine depends on muscle mass and
+# kidney function, both of which change with age in ways that need not be
+# linear. Sex is adjusted linearly. The exposure of interest is the in-hospital
+# death group and, in particular, its day x died interaction.
+#
+# All models are mixed models fitted in mgcv, so they respect the repeated
+# measures: s(subject, bs = "re") is a random intercept per patient and
+# s(day, subject, bs = "re") a random slope (the structure chosen in part a).
+pat <- cr[!duplicated(cr$subject), ]
+summary(pat$age)
+
+# Unadjusted (no age), for reference
+gam.none <- gam(log2cr ~ gender + day * died +
+                  s(subject, bs = "re") + s(day, subject, bs = "re"),
+                data = cr, method = "REML")
+# (1) age as a linear term
+gam.lin  <- gam(log2cr ~ age + gender + day * died +
+                  s(subject, bs = "re") + s(day, subject, bs = "re"),
+                data = cr, method = "REML")
+# (2) age as a penalized smooth (thin-plate spline, k = 5 because
+#     there are only 62 distinct patient ages)
+gam.smo  <- gam(log2cr ~ s(age, k = 5) + gender + day * died +
+                  s(subject, bs = "re") + s(day, subject, bs = "re"),
+                data = cr, method = "REML")
+
+#### Step 1: estimated degrees of freedom of s(age) ####
+cat("Smooth-term table (edf = 1 means linear; larger = more wiggly):\n")
+print(summary(gam.smo)$s.table)
+
+#### Step 2: AIC, linear vs smooth age ####
+aic.tab <- data.frame(model = c("No age", "Linear age", "Smooth age s(age)"),
+                      AIC   = c(AIC(gam.none), AIC(gam.lin), AIC(gam.smo)))
+aic.tab$dAIC <- aic.tab$AIC - min(aic.tab$AIC)
+print(aic.tab, digits = 4, row.names = FALSE)
+
+# Check: refit both by ML (the usual choice when comparing fixed-effect
+# structures). The smooth is penalized all the way down to a straight line.
+gam.lin.ml <- update(gam.lin, method = "ML")
+gam.smo.ml <- update(gam.smo, method = "ML")
+cat(sprintf("ML fits: edf(age) = %.2f | AIC linear = %.2f | AIC smooth = %.2f\n",
+            summary(gam.smo.ml)$s.table["s(age)", "edf"], AIC(gam.lin.ml), AIC(gam.smo.ml)))
+
+#### Step 3: exposure effect under each adjustment ####
+pick <- function(fit, label) {
+  pt <- summary(fit)$p.table
+  data.frame(adjustment = label, term = c("diedDied", "day:diedDied"),
+             est = pt[c("diedDied", "day:diedDied"), "Estimate"],
+             se  = pt[c("diedDied", "day:diedDied"), "Std. Error"],
+             p   = pt[c("diedDied", "day:diedDied"), "Pr(>|t|)"])
+}
+eff <- rbind(pick(gam.none, "No age"), pick(gam.lin, "Linear age"),
+             pick(gam.smo, "Smooth age"))
+print(eff, digits = 3, row.names = FALSE)
+cat("\nLinear age term:\n"); print(summary(gam.lin)$p.table["age", ])
+
+#### Plot: smooth vs linear age adjustment ####
+###############################################
+# >>> RUN TOGETHER: this plot is built by several commands. Highlight every line
+# >>> from here down to par(mfrow = c(1, 1)) and press Cmd+Enter (or run the whole chunk
+# >>> with Cmd+Shift+Enter). Running one line at a time gives errors or a blank/partial plot.
+par(mfrow = c(1, 2))
+plot(gam.smo, select = 1, seWithMean = TRUE, rug = TRUE,
+     xlab = "Age at admission (years)", ylab = "Partial effect of age on log2 creatinine",
+     main = sprintf("GAM smooth s(age): edf = %.2f",
+                    summary(gam.smo)$s.table["s(age)", "edf"]))
+abline(a = -coef(gam.lin)["age"] * mean(cr$age), b = coef(gam.lin)["age"],
+       col = "red", lwd = 2, lty = 2)     # linear age effect, centred like the smooth
+abline(h = 0, lty = 3, col = "gray")
+legend("topleft", c("Smooth (GAM) +/- 2 SE", "Linear"), col = c("black", "red"),
+       lty = c(1, 2), lwd = c(1, 2), bty = "n", cex = 0.8)
+
+# Exposure effect (day x died slope difference) under each adjustment
+sl <- eff[eff$term == "day:diedDied", ]
+bp <- barplot(sl$est, names.arg = sl$adjustment, col = c("gray80", "tomato", "steelblue"),
+              ylim = c(0, max(sl$est + 1.96 * sl$se) * 1.15),
+              ylab = "day x died estimate (log2 units / day)",
+              main = "Exposure effect by age adjustment")
+arrows(bp, sl$est - 1.96 * sl$se, bp, sl$est + 1.96 * sl$se,
+       angle = 90, code = 3, length = 0.05)
+par(mfrow = c(1, 1))
 
 ```
 
-## Conclusions
+**What the code does.** It uses **age** as the covariate and fits the model three ways: without age, with age as a straight line (linear), and with age as a curve (GAM smooth). It then checks whether the curve is needed and whether adjusting for age changes the main result.
 
-_Summarize key findings and their biological interpretation._
+Age is a good choice because creatinine can change with age in a non-straight way: kidney function gets worse with age, but muscle mass (which raises creatinine) also drops in older people. Age is also related to the risk of dying, so it could affect the group comparison.
 
-## Session info
+**How it works.** All three models use `mgcv::gam()`. The terms `s(subject, bs = "re")` and `s(day, subject, bs = "re")` give each patient their own starting level and slope, as in part (a), so repeated days from the same patient are not treated as independent. Sex is also included. `s(age, k = 5)` lets the age effect bend if the data support it. The **edf** shows how much it bends (1 = straight line). The models are compared with AIC, and refit with `method = "ML"` as a check. The plot shows the age curve with its uncertainty band next to the straight-line version, plus a bar chart of the main result under each model.
 
-```{r session-info}
-sessionInfo()
+**Is the curve needed? No.**
+
+- **edf = 2.77**: the curve bends a little, but the bend comes from a few young patients, the uncertainty band is very wide, and the straight line fits inside it everywhere.
+- **p = 0.26**: no evidence that age has a curved (or any) effect.
+- **AIC**: no age 140.6, linear 140.9, smooth 141.4. The curve does not improve the fit.
+- **ML check**: the curve flattens to a straight line (edf = 1.00) and the AICs are equal (142.01 vs 142.05).
+
+So **linear age is the better choice**. Age itself has only a small effect (about 6% higher creatinine per 10 years, p = 0.23).
+
+**Does adjusting for age change the result? No.**
+
+| Model | died (difference at day 0) | day × died (difference in slopes) | p (day × died) |
+|---|---|---|---|
+| No age | 0.072 | 0.0679 | 0.026 |
+| **Linear age (chosen)** | **0.099** | **0.0680** | **0.026** |
+| Smooth age | 0.057 | 0.0683 | 0.025 |
+
+The main finding, that creatinine falls in survivors but not in patients who died, is essentially the same with or without age (0.0679 vs 0.0680). This makes sense: age is the same for a patient every day, so it can move a patient's whole line up or down, but it cannot explain why the lines have different slopes.
+
+
+
+## Question 2
+
+Causal inference and missing data on observational repository data.
+
+Choose a table from the repository, MIMIC-III or NHANES are good candidates, that contains a real treatment or exposure variable, a plausible confounder, and an outcome. Do not simulate the confounding; use real variables from the table.
+
+### Part a
+
+Estimate the effect of the treatment or exposure on the outcome with a naive regression that ignores confounding, then re-estimate it using propensity score matching, inverse probability weighting, or an instrumental variable if you can identify a defensible instrument in the data. Compare the two estimates and discuss what the difference suggests about the confounding you adjusted for.
+
+
+**Data choice.** I used the **Diabetes 130-US Hospitals** table (`UCI_HEALTH_UCI296_Diabetes_130_US_Hospitals_for_Years_1999_2008`), which has about 100,000 hospital stays of patients with diabetes.
+
+- **Treatment:** an **HbA1c test** (long-term blood sugar test) was ordered during the stay.
+- **Outcome:** **readmitted within 30 days**.
+- **Confounders:** age, sex, admission type, admission source, length of stay, prior hospital visits, number of diagnoses, and primary diagnosis.
+
+Doctors don't order the test at random, so a simple comparison could be misleading.
+
+```{r Q2a, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=6, fig.width=9, results='show', cache=FALSE}
+
+#### Connection ####
+# Reuses the repository connection opened in Q1a. If this chunk is run on
+# its own (e.g. in a fresh session), reconnect first.
+if (!exists("con") || !DBI::dbIsValid(con)) {
+  library(repoquet)
+  repo_dir <- path.expand("~/repoquet_quick_example")
+  cfg   <- load_repository_config(file.path(repo_dir, "repository_config.R"))
+  paths <- RepositoryInitialize(cfg$FormattedDBPath)
+  con <- open_duckdb(FormattedDBPath = cfg$FormattedDBPath, DBName = cfg$DBName,
+                     TempDirPath = file.path(cfg$FormattedDBPath, "duckdb_temp"),
+                     GB = cfg$DuckDB_GB, ReadOnly = FALSE)
+}
+
+#### Confirm the table (as in Week 1 Part 3) ####
+#################################################
+tbl.dm <- "UCI_HEALTH_UCI296_Diabetes_130_US_Hospitals_for_Years_1999_2008"
+tbl.dm %in% DBI::dbListTables(con)                                   # should be TRUE
+DBI::dbGetQuery(con, sprintf('DESCRIBE "%s"', tbl.dm))[, c("column_name", "column_type")]
+
+#### Query the analysis cohort from DuckDB ####
+###############################################
+# One row per patient (their first encounter), so every row is independent.
+# Encounters that ended in death or hospice are removed: those patients
+# cannot be readmitted.
+q2.sql <- sprintf('
+SELECT encounter_id, patient_nbr, race, gender, age, admission_type_id,
+       admission_source_id, time_in_hospital, medical_specialty,
+       number_outpatient, number_emergency, number_inpatient,
+       number_diagnoses, diag_1, a1cresult, readmitted
+FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY patient_nbr ORDER BY encounter_id) AS enc_rank
+      FROM "%s")
+WHERE enc_rank = 1
+  AND discharge_disposition_id NOT IN (11, 13, 14, 19, 20, 21)   -- died / hospice
+  AND gender IN (\'Female\', \'Male\')', tbl.dm)
+dm <- DBI::dbGetQuery(con, q2.sql)
+names(dm) <- tolower(names(dm))
+cat("Patients (first encounters):", nrow(dm), "\n")
+
+#### Define treatment, outcome and confounders ####
+###################################################
+# Treatment: an HbA1c test was ordered during the admission
+dm$a1c.tested <- as.integer(dm$a1cresult != "None")
+# Outcome: readmitted within 30 days of discharge
+dm$readmit30  <- as.integer(dm$readmitted == "<30")
+
+# Confounders: things that existed before/at admission and that plausibly
+# affect both whether HbA1c is ordered and whether the patient comes back.
+age.mid <- c("[0-10)" = 5, "[10-20)" = 15, "[20-30)" = 25, "[30-40)" = 35, "[40-50)" = 45,
+             "[50-60)" = 55, "[60-70)" = 65, "[70-80)" = 75, "[80-90)" = 85, "[90-100)" = 95)
+dm$age.yr   <- unname(age.mid[dm$age])                    # age band -> midpoint (years)
+dm$gender   <- factor(dm$gender)
+dm$adm.type <- factor(ifelse(dm$admission_type_id == 1, "Emergency",
+                      ifelse(dm$admission_type_id == 2, "Urgent",
+                      ifelse(dm$admission_type_id == 3, "Elective", "Other/unknown"))))
+dm$adm.src  <- factor(ifelse(dm$admission_source_id == 7, "Emergency room",
+                      ifelse(dm$admission_source_id %in% c(1, 2, 3), "Referral", "Other/unknown")))
+# Primary diagnosis (ICD-9 code) -> broad group, as in Strack et al. (2014)
+icd <- suppressWarnings(as.numeric(dm$diag_1))
+dm$diag.grp <- factor(ifelse(grepl("^250", dm$diag_1), "Diabetes",
+               ifelse(icd >= 390 & icd <= 459 | icd == 785, "Circulatory",
+               ifelse(icd >= 460 & icd <= 519 | icd == 786, "Respiratory",
+               ifelse(icd >= 520 & icd <= 579 | icd == 787, "Digestive",
+               ifelse(icd >= 800 & icd <= 999, "Injury",
+               ifelse(icd >= 710 & icd <= 739, "Musculoskeletal",
+               ifelse(icd >= 580 & icd <= 629 | icd == 788, "Genitourinary",
+               ifelse(icd >= 140 & icd <= 239, "Neoplasms", "Other")))))))))
+dm$diag.grp[is.na(dm$diag.grp)] <- "Other"                # V/E codes and missing codes
+dm$diag.grp <- relevel(dm$diag.grp, ref = "Other")
+
+table(HbA1c_tested = dm$a1c.tested, Readmitted_30d = dm$readmit30)
+
+#### 1) Naive regression: ignores confounding ####
+##################################################
+# Linear probability model, so the coefficient is a risk difference
+# (difference in the probability of 30-day readmission)
+library(sandwich); library(lmtest)
+naive.fit <- lm(readmit30 ~ a1c.tested, data = dm)
+coeftest(naive.fit, vcov = vcovHC(naive.fit, type = "HC1"))
+
+#### 2) Propensity score: P(HbA1c tested | confounders) ####
+############################################################
+ps.formula <- a1c.tested ~ age.yr + gender + adm.type + adm.src + time_in_hospital +
+  number_outpatient + number_emergency + number_inpatient + number_diagnoses + diag.grp
+ps.model <- glm(ps.formula, data = dm, family = binomial)
+dm$ps    <- predict(ps.model, type = "response")
+round(summary(ps.model)$coefficients, 3)        # which factors predict being tested?
+
+#### 3) Propensity score matching (1:1 nearest neighbour) ####
+##############################################################
+library(MatchIt)
+set.seed(2026)
+match.out <- matchit(ps.formula, data = dm, method = "nearest", ratio = 1,
+                     distance = "glm", caliper = 0.1)     # caliper: 0.1 SD of the logit PS
+match.out
+matched.df <- match.data(match.out)
+match.fit  <- lm(readmit30 ~ a1c.tested, data = matched.df, weights = weights)
+# Robust SEs clustered on matched pairs
+coeftest(match.fit, vcov = vcovCL(match.fit, cluster = ~ subclass))
+
+#### 4) Inverse probability weighting (ATE) ####
+################################################
+library(WeightIt)
+ipw.out <- weightit(ps.formula, data = dm, method = "glm", estimand = "ATE")
+summary(ipw.out)                                   # check for extreme weights
+ipw.fit <- lm(readmit30 ~ a1c.tested, data = dm, weights = ipw.out$weights)
+coeftest(ipw.fit, vcov = vcovHC(ipw.fit, type = "HC1"))
+
+#### Compare the three estimates ####
+#####################################
+est.row <- function(fit, V, label, n) {
+  b <- coef(fit)["a1c.tested"]; se <- sqrt(V["a1c.tested", "a1c.tested"])
+  data.frame(method = label, n = n, risk.diff.pp = 100 * b,
+             lo = 100 * (b - 1.96 * se), hi = 100 * (b + 1.96 * se),
+             p = 2 * pnorm(-abs(b / se)))
+}
+q2a.res <- rbind(
+  est.row(naive.fit, vcovHC(naive.fit, type = "HC1"), "Naive regression", nrow(dm)),
+  est.row(match.fit, vcovCL(match.fit, cluster = ~ subclass), "PS matching (ATT)", nrow(matched.df)),
+  est.row(ipw.fit,   vcovHC(ipw.fit, type = "HC1"), "IPW (ATE)", nrow(dm)))
+print(q2a.res, digits = 3, row.names = FALSE)
+
+#### Plots: covariate balance + the three estimates ####
+########################################################
+library(cobalt)
+love.plot(match.out, weights = list(IPW = ipw.out), stats = "mean.diffs", abs = TRUE,
+          thresholds = c(m = 0.1), var.order = "unadjusted", binary = "std",
+          sample.names = c("Unadjusted", "PS matching", "IPW"),
+          title = "Covariate balance: HbA1c tested vs not tested")
+
+library(ggplot2)
+q2a.res$method <- factor(q2a.res$method, levels = rev(q2a.res$method))
+ggplot(q2a.res, aes(x = risk.diff.pp, y = method)) +
+  geom_vline(xintercept = 0, linetype = 2, color = "gray50") +
+  geom_errorbar(aes(xmin = lo, xmax = hi), width = 0.2, orientation = "y") +
+  geom_point(size = 3, color = "steelblue") +
+  labs(title = "Effect of HbA1c testing on 30-day readmission",
+       x = "Risk difference (percentage points, 95% CI)", y = NULL) +
+  theme_minimal()
+
 ```
+
+**What the code does.** It pulls one hospital stay per patient and estimates the effect of HbA1c testing three ways: a naive regression, propensity score matching, and inverse probability weighting (IPW).
+
+**How it works.**
+
+- **SQL query:** keeps each patient's first stay and removes stays that ended in death or hospice. This leaves **69,970 patients** (12,845 tested).
+- **Naive regression:** `lm(readmit30 ~ a1c.tested)` compares readmission rates directly. The result is a **risk difference** (change in the chance of readmission).
+- **Propensity score:** `glm()` predicts each patient's chance of being tested from the confounders.
+- **Matching:** `matchit()` pairs each tested patient with a similar untested patient and compares the pairs.
+- **IPW:** `weightit()` weights patients so the two groups look alike, then runs a weighted regression.
+- **Plots:** the balance plot shows how different the groups were before and after adjustment (below 0.1 = balanced). The second plot shows the three estimates.
+
+**Results.**
+
+| Method | Risk difference | 95% CI | p |
+|---|---|---|---|
+| Naive regression | −0.71 points | −1.24 to −0.17 | 0.009 |
+| PS matching | −0.65 | −1.34 to +0.04 | 0.07 |
+| IPW | −0.49 | −1.10 to +0.12 | 0.12 |
+
+**Interpretation.**
+
+- **Naive:** tested patients were readmitted less often (8.4% vs 9.1%), which looks like a significant benefit.
+- **But the groups were different.** Tested patients were **younger** (61 vs 66) and had **fewer prior hospital stays**. These patients are less likely to be readmitted anyway, so part of the "benefit" comes from who got tested, not from the test.
+- **After adjustment:** matching and IPW balance all confounders. The benefit **shrinks** and is **no longer significant**.
+- **Conclusion:** confounding made HbA1c testing look more helpful than it is. The true effect is small (under 1 percentage point) and may be zero. These methods only adjust for measured confounders, so unmeasured ones could still bias the result.
+
+
+### Part b
+
+Identify a variable in the same table with real missingness (do not introduce missingness artificially). Compare a complete-case analysis to a multiple imputation analysis of the same relationship, and frame the comparison the way the Notes frame intention-to-treat versus per-protocol analysis: which estimate would you report as the primary result, and why.
+
+
+```{r Q2b, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5, fig.width=9, results='show', cache=FALSE}
+
+#### Variables with real missingness ####
+#########################################
+# Uses the cohort `dm` built in part a. In this table missing values are
+# stored as the text "NaN" (originally "?"), so convert them to real NAs.
+to.na <- function(x) { x[x %in% c("NaN", "?", "")] <- NA; x }
+
+# Admitting physician specialty: grouped into the main categories
+spec <- to.na(dm$medical_specialty)
+dm$specialty <- factor(ifelse(is.na(spec), NA,
+                 ifelse(spec == "InternalMedicine", "Internal medicine",
+                 ifelse(spec == "Family/GeneralPractice", "Family/general practice",
+                 ifelse(spec == "Emergency/Trauma", "Emergency/trauma",
+                 ifelse(spec == "Cardiology", "Cardiology",
+                 ifelse(grepl("Surg", spec), "Surgery", "Other")))))))
+# Race: grouped into three categories
+rc <- to.na(dm$race)
+dm$race.grp <- factor(ifelse(is.na(rc), NA,
+                ifelse(rc == "Caucasian", "White",
+                ifelse(rc == "AfricanAmerican", "Black", "Other"))))
+
+# How much is missing?
+round(100 * colMeans(is.na(dm[, c("specialty", "race.grp")])), 1)       # % missing
+cat("Patients with complete records:", sum(complete.cases(dm[, c("specialty", "race.grp")])),
+    "of", nrow(dm), "\n")
+
+# Is the missingness random? Compare patients with and without a recorded specialty
+dm$spec.missing <- is.na(dm$specialty)
+aggregate(cbind(readmit30, a1c.tested, age.yr, number_inpatient,
+                er.admit = adm.src == "Emergency room") ~ spec.missing, data = dm, FUN = mean)
+chisq.test(table(dm$spec.missing, dm$readmit30))       # missingness vs outcome
+chisq.test(table(dm$spec.missing, dm$adm.src))         # missingness vs admission source
+
+#### The relationship analysed: HbA1c testing -> 30-day readmission ####
+# Regression adjustment for the part a confounders PLUS specialty and race
+# (both plausible confounders: specialists order HbA1c at different rates,
+# and readmission rates differ by specialty and race).
+q2b.formula <- readmit30 ~ a1c.tested + age.yr + gender + adm.type + adm.src +
+  time_in_hospital + number_outpatient + number_emergency + number_inpatient +
+  number_diagnoses + diag.grp + specialty + race.grp
+
+#### 1) Complete-case analysis ####
+###################################
+# lm() silently drops every patient with a missing value
+cc.fit <- lm(q2b.formula, data = dm)
+cat("Complete-case n =", nobs(cc.fit), "\n")
+summary(cc.fit)$coefficients["a1c.tested", ]
+
+#### 2) Multiple imputation (mice) ####
+#######################################
+library(mice)
+mi.vars <- c("readmit30", "a1c.tested", "age.yr", "gender", "adm.type", "adm.src",
+             "time_in_hospital", "number_outpatient", "number_emergency",
+             "number_inpatient", "number_diagnoses", "diag.grp", "specialty", "race.grp")
+mi.df <- dm[, mi.vars]
+
+meth <- make.method(mi.df)          # "polyreg" (multinomial) for the two incomplete factors
+meth
+# (takes ~3 minutes: 5 imputed datasets x 5 iterations on ~70,000 patients)
+imp <- mice(mi.df, m = 5, maxit = 5, method = meth, seed = 2026, printFlag = FALSE)
+
+mi.fit    <- with(imp, lm(readmit30 ~ a1c.tested + age.yr + gender + adm.type + adm.src +
+                            time_in_hospital + number_outpatient + number_emergency +
+                            number_inpatient + number_diagnoses + diag.grp +
+                            specialty + race.grp))
+mi.pooled <- summary(pool(mi.fit), conf.int = TRUE)   # Rubin's rules
+mi.pooled[mi.pooled$term == "a1c.tested", ]
+
+#### Compare complete-case vs multiple imputation ####
+######################################################
+cc.ci <- confint(cc.fit)["a1c.tested", ]
+mi.row <- mi.pooled[mi.pooled$term == "a1c.tested", ]
+q2b.res <- data.frame(
+  analysis = c("Complete-case", "Multiple imputation"),
+  n        = c(nobs(cc.fit), nrow(mi.df)),
+  risk.diff.pp = 100 * c(coef(cc.fit)["a1c.tested"], mi.row$estimate),
+  lo = 100 * c(cc.ci[1], mi.row$conf.low),
+  hi = 100 * c(cc.ci[2], mi.row$conf.high),
+  p  = c(summary(cc.fit)$coefficients["a1c.tested", "Pr(>|t|)"], mi.row$p.value))
+print(q2b.res, digits = 3, row.names = FALSE)
+
+#### Plots ####
+###############
+library(ggplot2)
+# (1) Specialty mix: recorded values vs the values mice filled in
+obs.tab <- prop.table(table(dm$specialty))
+imp.tab <- prop.table(table(unlist(lapply(1:imp$m, function(i)
+  complete(imp, i)$specialty[is.na(mi.df$specialty)]))))
+spec.df <- data.frame(specialty = rep(names(obs.tab), 2),
+                      pct = 100 * c(obs.tab, imp.tab[names(obs.tab)]),
+                      source = rep(c("Recorded", "Imputed"), each = length(obs.tab)))
+ggplot(spec.df, aes(x = reorder(specialty, -pct), y = pct, fill = source)) +
+  geom_col(position = "dodge") +
+  scale_fill_manual(values = c(Recorded = "steelblue", Imputed = "tomato")) +
+  labs(title = "Admitting specialty: recorded vs imputed values",
+       x = NULL, y = "% of patients", fill = NULL) +
+  theme_minimal() + theme(axis.text.x = element_text(angle = 20, hjust = 1))
+
+# (2) The HbA1c effect under each analysis
+q2b.res$analysis <- factor(q2b.res$analysis, levels = rev(q2b.res$analysis))
+ggplot(q2b.res, aes(x = risk.diff.pp, y = analysis)) +
+  geom_vline(xintercept = 0, linetype = 2, color = "gray50") +
+  geom_errorbar(aes(xmin = lo, xmax = hi), width = 0.2, orientation = "y") +
+  geom_point(size = 3, color = c("tomato", "steelblue")) +
+  geom_text(aes(label = paste0("n = ", format(n, big.mark = ","))), vjust = -1.2, size = 3.5) +
+  labs(title = "Effect of HbA1c testing on 30-day readmission",
+       subtitle = "Adjusted for confounders including specialty and race",
+       x = "Risk difference (percentage points, 95% CI)", y = NULL) +
+  theme_minimal()
+
+```
+
+**Variables with real missingness.** The **admitting physician's specialty** is missing for **48%** of patients and **race** for 2.7% (recorded as "?" in the raw data). Only **35,393 of 69,970** patients have both.
+
+**What the code does.** It estimates the same relationship as part a (HbA1c testing → readmission), adjusted for the part a confounders **plus specialty and race**, two ways:
+
+- **Complete-case:** uses only patients with both values recorded.
+- **Multiple imputation:** fills in the missing values and keeps everyone.
+
+**How it works.**
+
+- **Checking the missingness:** patients with missing specialty were more often admitted through the ER (61% vs 46%) and were readmitted slightly more (9.2% vs 8.7%). So the missing values are **not random**.
+- **Complete-case:** `lm()` automatically drops anyone with a missing value.
+- **Multiple imputation:** `mice()` makes 5 copies of the data and fills in the missing values using the other variables. The model is run on each copy, and `pool()` combines the results. This takes about 3 minutes.
+- **Plots:** the first compares recorded and imputed specialties. The second compares the two estimates.
+
+**Results.**
+
+| Analysis | Patients | Risk difference | 95% CI | p |
+|---|---|---|---|---|
+| Complete-case | 35,393 | −0.72 points | −1.49 to +0.06 | 0.07 |
+| **Multiple imputation** | **69,970** | **−0.54** | **−1.10 to +0.02** | **0.06** |
+
+**Interpretation.**
+
+- **Both analyses agree:** HbA1c testing is linked to a small, not quite significant drop in readmission, similar to part a.
+- **Multiple imputation is more precise.** It uses twice as many patients, so its confidence interval is narrower.
+- **Complete cases are not a random group.** They include fewer ER patients, as the first plot shows.
+
+**Which result is primary? Multiple imputation.** The Notes recommend ITT with multiple imputation as the primary analysis and per-protocol as secondary:
+
+- **Multiple imputation is like ITT:** it keeps **everyone** in the analysis.
+- **Complete-case is like per-protocol:** it keeps only patients with complete records, a non-random subset that can be biased.
+
+So the primary result is the **multiple imputation estimate (−0.54 points)**, with complete-case as a check. The two are close, so the missing data don't change the conclusion.
+
+
+## Question 3
+
+Classifier performance and meta-analysis across independent GEO datasets.
+
+Identify two or three independent GEO series studying the same condition (different cohorts or platforms are fine, as long as the biological question is comparable), and download each with GEODataDownload().
+
+### Part a
+
+For each dataset, build a classifier that predicts the treatment/control or disease/control grouping from gene expression, and plot the ROC curve. Compare AUC across datasets and choose an optimal classification threshold for at least one of them, following the approach in this week’s Notes.
+
+
+**Data choice.** I used three independent GEO studies of **lung adenocarcinoma vs normal lung tissue**, from three different countries. All three use the same Affymetrix array (GPL570).
+
+| GEO series | Cohort | Tumour | Normal | Notes |
+|---|---|---|---|---|
+| GSE19804 | Taiwan | 60 | 60 | tumour and normal from the same patients |
+| GSE31210 | Japan | 226 | 20 | very unbalanced |
+| GSE19188 | Netherlands | 45 | 65 | other tumour types (squamous, large-cell) left out |
+
+```{r Q3a, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=6.5, fig.width=7.5, results='show', cache=FALSE}
+
+#### Packages ####
+suppressPackageStartupMessages({
+  library(GEOquery); library(Biobase); library(data.table); library(org.Hs.eg.db)
+  library(glmnet); library(pROC)
+})
+
+#### Three independent lung adenocarcinoma cohorts (all Affymetrix GPL570) ####
+###############################################################################
+geo.sets <- data.frame(
+  DS      = c("GSE19804", "GSE31210", "GSE19188"),
+  cohort  = c("Taiwan", "Japan", "Netherlands"),
+  gpl     = "GPL570")
+
+cache_dir <- "GEOcache"                         # kept next to the Rmd, downloaded only once
+dir.create(cache_dir, showWarnings = FALSE)
+for (DS in geo.sets$DS) {
+  f <- file.path(cache_dir, paste0(DS, "_series_matrix.txt.gz"))
+  if (!file.exists(f))
+    download.file(sprintf("https://ftp.ncbi.nlm.nih.gov/geo/series/%snnn/%s/matrix/%s_series_matrix.txt.gz",
+                          substr(DS, 1, nchar(DS) - 3), DS, DS), destfile = f, mode = "wb")
+}
+
+#### Week 1 Part 3: GEODataDownload() ####
+##########################################
+GEODataDownload <- function(DS, gpl, gsm, PlateAnnotInfo, GenerateMetaData, Technology){
+  library(DESeq2); library(limma); library(data.table)
+  if(Technology == "Array"){
+    # Read the local copy if it exists (no internet needed); otherwise download
+    gse_local <- file.path("GEOcache", paste0(DS, "_series_matrix.txt.gz"))
+    gset <- if (file.exists(gse_local)) list(getGEO(filename = gse_local, getGPL = FALSE)) else getGEO(DS)
+    if(length(gset) > 1) idx <- grep(gpl, attr(gset, "names")) else idx <- 1
+    gset <- gset[[idx]]
+    fvarLabels(gset) <- make.names(fvarLabels(gset))
+    comp <- gsub(" ", "", gsm)
+    comp <- gsub(",", "", comp)
+    gsms <- paste0(comp)
+    #### Set up raw names ####
+    sml <- c()
+    for(i in 1:nchar(gsms)){ sml[i] <- substr(gsms,i,i)}
+    ex <- exprs(gset)
+    qx <- as.numeric(quantile(ex, c(0., 0.25, 0.5, 0.75, 0.99, 1.0), na.rm=T))
+    LogC <- (qx[5] > 100) ||
+      (qx[6]-qx[1] > 50 && qx[2] > 0) ||
+      (qx[2] > 0 && qx[2] < 1 && qx[4] < 2)
+    if(LogC){ ex[which(ex <= 0)] <- NaN
+    exprs(gset) <- log2(ex) }
+    sml <- paste("G", sml, sep="")
+    f1 <- as.factor(sml)
+    gset$description2 <- f1
+    design <- model.matrix(~description2 + 0, gset)
+    colnames(design) <- levels(f1)
+    fit <- lmFit(gset, design)
+    cont.matrix <- makeContrasts(G1-G0, levels = design)
+    fit2 <- contrasts.fit(fit, cont.matrix)
+    fit2 <- eBayes(fit2, 0.01)
+    tT <- topTable(fit2, adjust="fdr", sort.by = "B", number = 25000000000)
+    #### subset ####
+    ex2 <- data.table(subset(tT, select=c("ID", "logFC", "P.Value", "adj.P.Val")))
+    ex2$ID <- as.character(ex2$ID)
+    #### annotate with gene names ####
+    plat <- PlateAnnotInfo[GPLID == gpl,][,!"GPLID", with = FALSE]
+    if(nrow(plat) == 0){ print(paste("There is no annotation information available for", gpl)) }
+    plat$ID <- as.character(plat$ID)
+    plat <- plat[!duplicated(plat$ID),]
+    ex2 <- merge(plat, ex2, by = "ID")
+    ex2$ID <- as.character(ex2$ID)
+    exraw <- data.table(ex)
+    exraw$ID <- as.character(rownames(ex))
+    #### annotate raw data with gene names ####
+    ex2 <- merge(ex2, exraw, by = "ID")
+    #### Generate Meta Data ####
+    Pdat <- pData(gset)
+    #### Add Meta data ####
+    Pdat <- as.data.table(Pdat)
+    return(list(Data = ex2, MetaData = Pdat))
+  }
+
+  if(Technology == "RNAseq"){
+    ACC <- paste("acc=", DS, sep = "")
+    file <- paste("file=", DS, "_raw_counts_GRCh38.p13_NCBI.tsv.gz", sep = "")
+    comp <- gsub(" ", "", gsm)
+    comp <- gsub(",", "", comp)
+    gsms <- paste0(comp)
+    #### Set up DEG names ####
+    urld <- "https://www.ncbi.nlm.nih.gov/geo/download/?format=file&type=rnaseq_counts"
+    path <- paste(urld, ACC, file, sep="&");
+    tbl <- as.matrix(data.table::fread(path, header=T, colClasses="integer"), rownames="GeneID")
+    exraw <- tbl
+    apath <- paste(urld, "type=rnaseq_counts", "file=Human.GRCh38.p13.annot.tsv.gz", sep="&")
+    annot <- data.table::fread(apath, header=T, quote="", stringsAsFactors=F, data.table=F)
+    rownames(annot) <- annot$GeneID
+    sml <- strsplit(gsms, split="")[[1]]
+    sel <- which(sml != "X")
+    sml <- sml[sel]
+    tbl <- tbl[ ,sel]
+    gs <- factor(sml)
+    groups <- make.names(c("Ctrl", "Tx"))
+    levels(gs) <- groups
+    sample_info <- data.frame(Group = gs, row.names = colnames(tbl))
+    keep <- rowSums( tbl >= 10 ) >= min(table(gs))
+    tbl <- tbl[keep, ]
+    ds <- DESeqDataSetFromMatrix(countData=tbl, colData=sample_info, design= ~Group)
+    ds <- DESeq(ds, test="Wald", sfType="poscount")
+    r <- results(ds, contrast=c("Group", groups[2], groups[1]), alpha=0.05, pAdjustMethod ="fdr")
+    tT <- r[order(r$padj)[1:length(r$padj)],]
+    tT <- merge(as.data.frame(tT), annot, by=0, sort=F)
+    tT <- subset(tT, select=c("GeneID","padj","pvalue","lfcSE","stat","log2FoldChange","baseMean","Symbol","Description"))
+    #### subset ####
+    ex2 <- data.table(subset(tT, select=c("GeneID", "Symbol", "Description", "log2FoldChange", "pvalue", "padj")))
+    #### Adjust column names ####
+    setnames(ex2, c("GeneID", "Symbol", "Description"), c("ENTREZID", "SYMBOL", "GENENAME"))
+    #### Get Raw data ####
+    GeneID <- as.integer(rownames(exraw))
+    exraw <- as.data.table(exraw)
+    #### Update column names ####
+    exraw$ENTREZID <- GeneID
+    #### merge FC and raw data together ####
+    mer <- merge(ex2, exraw, by = "ENTREZID")
+    return(mer)
+  }
+}
+
+#### Week 1 Part 3: GPL570 probe annotation table ####
+#######################################################
+gpl_cached <- list.files(cache_dir, pattern = "^GPL570\\.soft", full.names = TRUE)
+z <- if (length(gpl_cached)) getGEO(filename = gpl_cached[1]) else getGEO("GPL570", destdir = cache_dir)
+PlateAnnotInfo <- as.data.table(z@dataTable@table)
+PlateAnnotInfo <- PlateAnnotInfo[,c("ID", "Gene Symbol", "ENTREZ_GENE_ID"), with = FALSE]
+PlateAnnotInfo$`Gene Symbol` <- gsub(" ///.+", "", PlateAnnotInfo$`Gene Symbol`)
+PlateAnnotInfo$ENTREZ_GENE_ID <- gsub(" ///.+", "", PlateAnnotInfo$ENTREZ_GENE_ID)
+PlateAnnotInfo <- PlateAnnotInfo[!PlateAnnotInfo$`Gene Symbol` == "",]
+setnames(PlateAnnotInfo, c("Gene Symbol", "ENTREZ_GENE_ID"), c("SYMBOL", "ENTREZID"))
+PlateAnnotInfo <- PlateAnnotInfo[!is.na(ENTREZID),]
+PlateAnnotInfo <- PlateAnnotInfo[!ENTREZID == "",]
+PlateAnnotInfo$ENTREZID <- as.character(PlateAnnotInfo$ENTREZID)
+mappings <- AnnotationDbi::select(org.Hs.eg.db, keys=PlateAnnotInfo$ENTREZID, columns=c("GENENAME"), keytype="ENTREZID")
+PlateAnnotInfo <- unique(merge(PlateAnnotInfo, mappings, by = "ENTREZID", allow.cartesian = TRUE))
+PlateAnnotInfo <- PlateAnnotInfo[,c("ID", "ENTREZID", "SYMBOL", "GENENAME")]
+PlateAnnotInfo$GPLID <- "GPL570"
+
+# Read a GEO series as an ExpressionSet (what GEODataDownload() expects).
+# Newer GEOquery versions return a SummarizedExperiment by default, so ask
+# for an ExpressionSet when the installed version supports that option.
+read_series <- function(...) {
+  if ("returnType" %in% names(formals(GEOquery::getGEO)))
+    GEOquery::getGEO(..., returnType = "ExpressionSet") else GEOquery::getGEO(...)
+}
+# Reading a local series matrix also skips the probe annotation, which leaves
+# no "ID" column for GEODataDownload(). This temporary getGEO() wrapper fixes
+# both issues (same idea as Week 3) and is removed after the downloads.
+getGEO <- function(...) {
+  res <- read_series(...)
+  if (is(res, "ExpressionSet") && ncol(fData(res)) == 0)
+    fData(res) <- data.frame(ID = featureNames(res), row.names = featureNames(res))
+  res
+}
+
+#### Download each dataset and build a gene-level expression matrix ####
+#########################################################################
+# Group labels: 0 = normal lung, 1 = adenocarcinoma, X = other tumour types
+# (GSE19188 also has squamous and large-cell tumours, which are left out).
+label_samples <- function(meta) {
+  ch <- apply(meta[, grep("^characteristics_ch1", names(meta)), drop = FALSE], 1, paste, collapse = " | ")
+  ifelse(grepl("normal|healthy", ch, ignore.case = TRUE), "0",
+  ifelse(grepl("cell type: (LCC|SCC|other)", ch), "X", "1"))
+}
+# Patient ID, so a patient's tumour and normal samples stay together in CV
+patient_id <- function(meta) {
+  ttl <- as.character(meta$title); src <- as.character(meta$source_name_ch1)
+  id  <- ifelse(grepl("^Lung (Cancer|Normal) [0-9]+[TN]$", ttl),        # GSE19804: "Lung Cancer 2T"/"Lung Normal 2N"
+                sub("^Lung (Cancer|Normal) ([0-9]+)[TN]$", "\\2", ttl), ttl)
+  paired <- grepl("for KH[0-9]+", src)                                   # GSE31210: "normal lung tissue for KH007"
+  id[paired] <- sub(".*for (KH[0-9]+).*", "\\1", src[paired])
+  id
+}
+
+geo <- list()
+for (k in seq_len(nrow(geo.sets))) {
+  DS   <- geo.sets$DS[k]
+  meta <- pData(read_series(filename = file.path(cache_dir, paste0(DS, "_series_matrix.txt.gz")),
+                                 getGPL = FALSE))
+  grp  <- label_samples(meta)
+  out  <- GEODataDownload(DS = DS, gpl = geo.sets$gpl[k], gsm = paste(grp, collapse = ""),
+                          PlateAnnotInfo = PlateAnnotInfo, Technology = "Array")
+  dat  <- as.data.frame(out$Data)
+  keep <- meta$geo_accession[grp != "X"]                  # adenocarcinoma + normal only
+  ex   <- as.matrix(dat[, keep])
+  # GSE31210 is on the raw (MAS5) scale: put it on log2 like the other two
+  if (quantile(ex, 0.99, na.rm = TRUE) > 100) ex <- log2(pmax(ex, 1))
+  # One row per gene: keep the probe with the highest average expression
+  best <- order(dat$SYMBOL, -rowMeans(ex, na.rm = TRUE))
+  best <- best[!duplicated(dat$SYMBOL[best])]
+  ex   <- ex[best, ]; rownames(ex) <- dat$SYMBOL[best]
+  ex   <- ex[complete.cases(ex), ]
+  geo[[DS]] <- list(expr = ex,
+                    y = as.integer(grp[grp != "X"] == "1"),          # 1 = tumour
+                    patient = patient_id(meta)[grp != "X"])
+}
+rm(getGEO)                                        # back to the normal GEOquery::getGEO
+
+# Samples per dataset
+data.frame(dataset = names(geo), cohort = geo.sets$cohort,
+           genes = sapply(geo, function(g) nrow(g$expr)),
+           tumour = sapply(geo, function(g) sum(g$y == 1)),
+           normal = sapply(geo, function(g) sum(g$y == 0)))
+
+#### Classifier: LASSO logistic regression, honest cross-validated AUC ####
+###########################################################################
+# For each dataset:
+#  * use the 2,000 most variable genes (chosen without looking at the labels)
+#  * 5-fold cross-validation, folds assigned by PATIENT so paired tumour/normal
+#    samples are never split between training and test
+#  * inside each training fold, cv.glmnet() picks the LASSO penalty
+#  * every sample gets a predicted probability from a model that never saw it
+cv_lasso <- function(g, n.genes = 2000, k = 5, seed = 2026) {
+  set.seed(seed)
+  v  <- apply(g$expr, 1, var)
+  X  <- t(g$expr[order(v, decreasing = TRUE)[1:n.genes], ])
+  ids   <- unique(g$patient)
+  fold  <- setNames(sample(rep(1:k, length.out = length(ids))), ids)[g$patient]
+  prob  <- numeric(length(g$y))
+  for (f in 1:k) {
+    tr  <- fold != f
+    fit <- cv.glmnet(X[tr, ], g$y[tr], family = "binomial", alpha = 1, nfolds = 5)
+    prob[!tr] <- predict(fit, X[!tr, ], s = "lambda.1se", type = "response")
+  }
+  full  <- cv.glmnet(X, g$y, family = "binomial", alpha = 1, nfolds = 5)  # all samples, for the gene list
+  b     <- coef(full, s = "lambda.1se")[-1, 1]
+  list(prob = prob, roc = roc(g$y, prob, quiet = TRUE), genes = names(b)[b != 0])
+}
+clf <- lapply(geo, cv_lasso)
+
+# AUC with 95% CI (DeLong) for each dataset
+auc.tab <- data.frame(dataset = names(clf), cohort = geo.sets$cohort,
+                      AUC = sapply(clf, function(r) as.numeric(auc(r$roc))),
+                      t(sapply(clf, function(r) as.numeric(ci.auc(r$roc))[c(1, 3)])),
+                      genes.selected = sapply(clf, function(r) length(r$genes)))
+names(auc.tab)[4:5] <- c("CI.low", "CI.high")
+print(auc.tab, digits = 3, row.names = FALSE)
+
+#### Plot: ROC curves for the three datasets ####
+# >>> RUN TOGETHER: this plot is built by several commands. Highlight every line
+# >>> from here down to the legend(...) call and press Cmd+Enter (or run the whole chunk
+# >>> with Cmd+Shift+Enter). Running one line at a time gives errors or a blank/partial plot.
+cols <- c("steelblue", "tomato", "darkgreen")
+plot(clf[[1]]$roc, col = cols[1], lwd = 2, legacy.axes = TRUE,   # diagonal = random guessing
+     main = "Cross-validated ROC: tumour vs normal lung (LASSO classifier)")
+for (i in 2:3) lines(clf[[i]]$roc, col = cols[i], lwd = 2)
+legend("bottomright", lwd = 2, col = cols, bty = "n",
+       legend = sprintf("%s (%s): AUC = %.3f", auc.tab$dataset, auc.tab$cohort, auc.tab$AUC))
+
+#### Optimal threshold (Youden's J) for GSE31210 ####
+#####################################################
+# GSE31210 is the most unbalanced set (226 tumours vs 20 normals), so the
+# default 0.5 cut-off is not necessarily the best one.
+r31210 <- clf[["GSE31210"]]$roc
+best   <- coords(r31210, "best", best.method = "youden",
+                 ret = c("threshold", "sensitivity", "specificity"))
+print(best)
+pred.class <- as.integer(clf[["GSE31210"]]$prob >= best$threshold[1])
+table(Predicted = factor(pred.class, 0:1, c("Normal", "Tumour")),
+      Actual    = factor(geo[["GSE31210"]]$y, 0:1, c("Normal", "Tumour")))
+
+```
+
+**What the code does.** It downloads the three datasets with `GEODataDownload()`, builds a LASSO classifier for each one, plots the ROC curves, and picks an optimal threshold for GSE31210.
+
+**How it works.**
+
+- **Download:** the series files are saved in `GEOcache` so they download only once. `GEODataDownload()` from Week 1 reads them and adds gene names from the GPL570 annotation. A small `getGEO()` wrapper handles two issues: newer GEOquery versions return a different object type, and local files have no probe IDs.
+- **Clean-up:** GSE31210 is converted to log2 like the others, and each gene keeps its highest-expressed probe.
+- **Classifier:** LASSO logistic regression (`glmnet`) on the 2,000 most variable genes. LASSO keeps only the few genes that help most.
+- **Honest AUC:** 5-fold cross-validation, so every sample is predicted by a model that never saw it. Folds are made by **patient**, so a patient's tumour and normal samples are never split between training and testing.
+- **Threshold:** `coords(..., "best", best.method = "youden")` finds the cut-off that maximizes sensitivity + specificity.
+
+**Results.**
+
+| Dataset | AUC | 95% CI | Genes used |
+|---|---|---|---|
+| GSE19804 (Taiwan) | 0.978 | 0.947–1.000 | 8 |
+| GSE31210 (Japan) | 0.992 | 0.983–1.000 | 7 |
+| GSE19188 (Netherlands) | 0.942 | 0.883–1.000 | 19 |
+
+**Interpretation.**
+
+- **All three classifiers work very well** (AUC 0.94–0.99). Tumour and normal lung have very different expression, so a handful of genes is enough.
+- **GSE19188 is a little lower.** It is the smallest tumour group and its data were processed differently, so its estimate is noisier (wider CI). The three CIs overlap, so the datasets don't clearly differ.
+- **Optimal threshold (GSE31210):** the best cut-off is a predicted probability of **0.81**, not 0.5. This gives **97.8% sensitivity and 100% specificity**: all 20 normals are classified correctly and 221 of 226 tumours are caught. A higher cut-off makes sense here because tumours outnumber normals 11 to 1.
+
+
+### Part b
+
+Choose one gene, or a small panel of genes, that appears in all of the datasets you downloaded, and run a random-effects meta-analysis (REML) pooling its association with the outcome across datasets. Produce a forest plot and interpret the pooled effect size and the heterogeneity across studies. Discuss whether the classifier performance from part (a) and the meta-analysis result from part (b) tell a consistent story about the gene’s relevance to the condition.
+
+
+```{r Q3b, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5.5, fig.width=9, results='show', cache=FALSE}
+
+#### Gene chosen for the meta-analysis: AGER ####
+#################################################
+# AGER (receptor for advanced glycation end-products) is a marker of alveolar
+# type I cells, which make up most of the normal lung surface. It was chosen
+# in advance from the biology, not from the part a results.
+library(metafor)
+gene <- "AGER"
+sapply(geo, function(g) gene %in% rownames(g$expr))           # present in all three
+
+#### Effect size in each dataset: standardized mean difference ####
+###################################################################
+# The datasets are on different scales (GSE19188 is centred on each gene's
+# median), so raw differences are not comparable. The standardized mean
+# difference (Hedges' g = difference in means / pooled SD) puts every
+# dataset on the same scale. Negative g = lower in tumour.
+per.study <- do.call(rbind, lapply(seq_along(geo), function(i) {
+  e <- geo[[i]]$expr[gene, ]; y <- geo[[i]]$y
+  data.frame(dataset = names(geo)[i], cohort = geo.sets$cohort[i],
+             m.tumour = mean(e[y == 1]), sd.tumour = sd(e[y == 1]), n.tumour = sum(y == 1),
+             m.normal = mean(e[y == 0]), sd.normal = sd(e[y == 0]), n.normal = sum(y == 0))
+}))
+per.study <- escalc(measure = "SMD",
+                    m1i = m.tumour, sd1i = sd.tumour, n1i = n.tumour,
+                    m2i = m.normal, sd2i = sd.normal, n2i = n.normal,
+                    data = per.study, slab = paste0(dataset, " (", cohort, ")"))
+# (metafor warns that |g| > 2 is unusually large; here the effect really is that large)
+per.study[, c("dataset", "cohort", "n.tumour", "n.normal", "yi", "vi")]   # yi = Hedges' g
+
+#### Random-effects meta-analysis (REML) ####
+#############################################
+meta.re <- rma(yi, vi, data = per.study, method = "REML")
+summary(meta.re)
+predict(meta.re)                 # pooled g, its 95% CI, and the prediction interval
+
+# Fixed-effect model, for comparison
+meta.fe <- rma(yi, vi, data = per.study, method = "FE")
+cat(sprintf("Random effects: g = %.2f [%.2f, %.2f] | Fixed effect: g = %.2f [%.2f, %.2f]\n",
+            meta.re$b, meta.re$ci.lb, meta.re$ci.ub, meta.fe$b, meta.fe$ci.lb, meta.fe$ci.ub))
+cat(sprintf("Heterogeneity: I^2 = %.1f%%, tau^2 = %.3f, Q = %.2f (p = %.3f)\n",
+            meta.re$I2, meta.re$tau2, meta.re$QE, meta.re$QEp))
+
+#### Forest plot ####
+# >>> RUN TOGETHER: this plot is built by several commands. Highlight every line
+# >>> from here down to the title(...) line and press Cmd+Enter (or run the whole chunk
+# >>> with Cmd+Shift+Enter). Running one line at a time gives errors or a blank/partial plot.
+forest(meta.re, header = c("Dataset (cohort)", "Hedges' g [95% CI]"),
+       xlab = "Standardized mean difference in AGER (tumour - normal)",
+       ilab = cbind(per.study$n.tumour, per.study$n.normal), ilab.xpos = c(-7.4, -6.4),
+       xlim = c(-11, 3), alim = c(-4, 0), refline = 0)
+text(c(-7.4, -6.4), meta.re$k + 2, c("Tumour", "Normal"), font = 2, cex = 0.8)
+title(sprintf("Random-effects meta-analysis of AGER (REML): I\u00b2 = %.0f%%", meta.re$I2))
+
+#### Link back to part a: AGER as a classifier on its own ####
+##############################################################
+link.tab <- data.frame(
+  dataset        = names(geo),
+  AGER.AUC       = sapply(geo, function(g)
+                     as.numeric(auc(roc(g$y, g$expr[gene, ], direction = ">", quiet = TRUE)))),
+  LASSO.AUC      = auc.tab$AUC,
+  AGER.in.LASSO  = sapply(clf, function(r) gene %in% r$genes))
+print(link.tab, digits = 3, row.names = FALSE)
+
+# Why LASSO skips AGER: from a group of highly correlated genes it keeps only
+# one or two. Correlation of AGER with the genes LASSO did pick:
+picked <- intersect(unique(unlist(lapply(clf, `[[`, "genes"))), rownames(geo[[1]]$expr))
+r.picked <- sapply(picked, function(x) cor(geo[["GSE19804"]]$expr[gene, ],
+                                           geo[["GSE19804"]]$expr[x, ]))
+round(r.picked[order(-abs(r.picked))][1:5], 2)    # 5 strongest correlations (GSE19804)
+
+#### Plot: AGER expression by group in each dataset ####
+# >>> RUN TOGETHER: this plot is built by several commands. Highlight every line
+# >>> from here down to par(mfrow = c(1, 1)) and press Cmd+Enter (or run the whole chunk
+# >>> with Cmd+Shift+Enter). Running one line at a time gives errors or a blank/partial plot.
+par(mfrow = c(1, 3))
+for (i in seq_along(geo)) {
+  g <- geo[[i]]
+  boxplot(g$expr[gene, ] ~ factor(g$y, 0:1, c("Normal", "Tumour")),
+          col = c("steelblue", "tomato"), xlab = NULL, ylab = "AGER expression",
+          main = sprintf("%s (%s)\nAUC = %.3f", names(geo)[i], geo.sets$cohort[i], link.tab$AGER.AUC[i]))
+}
+par(mfrow = c(1, 1))
+
+```
+
+**Gene choice.** I chose **AGER** in advance, based on biology. It marks the alveolar type I cells that line normal lung and is known to be lost in lung adenocarcinoma. It is measured in all three datasets.
+
+**What the code does.** It measures how different AGER is between tumour and normal in each dataset, pools the three results with a random-effects meta-analysis, and draws a forest plot. It then compares AGER with the classifiers from part a.
+
+**How it works.**
+
+- **Effect size:** the datasets are on different scales, so each is converted to a **standardized mean difference** (Hedges' g = difference in means ÷ pooled SD) with `escalc()`. Negative g = lower in tumour.
+- **Meta-analysis:** `rma(method = "REML")` assumes each study has its own true effect drawn from a common distribution, and estimates the average effect and how much studies differ (τ², I²).
+- **Link to part a:** the code computes AGER's AUC on its own, checks whether LASSO selected it, and checks its correlation with the genes LASSO did pick.
+
+**Results.**
+
+| Dataset | Hedges' g | 95% CI |
+|---|---|---|
+| GSE19804 (Taiwan) | −2.93 | −3.44 to −2.41 |
+| GSE31210 (Japan) | −2.16 | −2.66 to −1.67 |
+| GSE19188 (Netherlands) | −3.12 | −3.68 to −2.56 |
+| **Pooled (random effects)** | **−2.73** | **−3.30 to −2.15** (p < 0.0001) |
+
+Heterogeneity: **I² = 73%**, τ² = 0.19, Q test p = 0.025. Prediction interval: −3.75 to −1.70.
+
+**Interpretation.**
+
+- **Pooled effect:** AGER is about **2.7 standard deviations lower in tumour** than in normal lung. That is a very large effect and is significant in every study.
+- **Heterogeneity:** I² = 73% means most of the variation between studies is real, not chance. The Japanese cohort shows a smaller drop (−2.16) than the other two (about −3). Possible reasons include its very small normal group (20 samples), different tissue processing, and different patients (it includes only early-stage, stage I–II tumours).
+- **But the direction never changes.** Even the prediction interval (−3.75 to −1.70) is far below zero, so any similar future study should also find AGER strongly reduced. The heterogeneity is about *how big* the effect is, not *whether* it exists.
+
+**Do parts a and b tell a consistent story? Yes.**
+
+| Dataset | AGER alone (AUC) | LASSO classifier (AUC) | AGER picked by LASSO? |
+|---|---|---|---|
+| GSE19804 | 0.971 | 0.978 | No |
+| GSE31210 | 0.974 | 0.992 | No |
+| GSE19188 | 0.950 | 0.942 | No |
+
+- **AGER on its own** classifies almost as well as the full LASSO model (AUC 0.95–0.97), matching the large effect in the meta-analysis.
+- **Why LASSO didn't pick it:** LASSO keeps just one or two genes from a group of genes that move together. AGER is highly correlated with genes it did pick (GPM6A r = 0.92, SPOCK2 r = 0.90, RTKN2 r = 0.87), which are other markers of normal alveolar tissue. LASSO used those instead, so leaving AGER out doesn't mean AGER is unimportant.
+- **One small difference:** GSE31210 has the best classifier but the smallest AGER effect. AUC only measures how well groups separate, while g also depends on spread, and GSE31210's tumours have very spread-out AGER levels. Both analyses still agree that loss of AGER (and of normal alveolar tissue) is a strong, reproducible marker of lung adenocarcinoma.
+
+## Question 4
+
+Nonlinear mixed-effects modeling of a real dose- or time-response relationship.
+
+Find a real dose- or time-response relationship in either data source. In the DuckDB repository, MIMIC-III drug administration records paired with a physiological response, for example a vasopressor infusion rate and mean arterial pressure, or an insulin dose and blood glucose, are good candidates. In GEO, a dose-titration or time-course treatment series would also work, provided it has enough points per subject or per sample to support a curve fit.
+
+### Part a
+
+Fit a nonlinear mixed-effects model appropriate to the shape of the relationship you found, an exponential decay/accumulation form if it behaves like a one-compartment pharmacokinetic process, or an Emax form if it saturates. Extract the population-level parameter estimates and the individual (BLUP) estimates for each subject.
+
+
+**Data choice.** I first checked MIMIC-III (vancomycin levels, insulin/glucose). The demo has too few repeated drug levels per patient (only 6 admissions with ≥ 3 vancomycin levels), and doses are adjusted to the response, which blurs the curve. So I used a clean GEO **dose-titration** series instead:
+
+- **GSE23515:** whole blood from **24 healthy donors**. Each donor's blood was split and irradiated at **0, 0.1, 0.5 and 2 Gy** (4 points per donor, 94 samples).
+- **Response:** expression of **FDXR**, a p53 target and one of the best-known radiation-response genes in blood. It rises steeply at low doses and then levels off, which is an **Emax** (saturating) shape.
+
+```{r Q4a, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5.5, fig.width=9, results='show', cache=FALSE}
+
+#### Packages ####
+suppressPackageStartupMessages({
+  library(GEOquery); library(Biobase); library(nlme); library(ggplot2)
+})
+
+#### Download GSE23515 and its platform annotation (GPL6480) ####
+#################################################################
+# Ex vivo radiation dose-response: whole blood from 24 healthy donors, each
+# split and irradiated at 0, 0.1, 0.5 and 2 Gy (Agilent 4x44K, log2 values).
+cache_dir <- "GEOcache"
+dir.create(cache_dir, showWarnings = FALSE)
+series.file <- file.path(cache_dir, "GSE23515_series_matrix.txt.gz")
+gpl.file    <- file.path(cache_dir, "GPL6480.soft.gz")
+if (!file.exists(series.file))
+  download.file("https://ftp.ncbi.nlm.nih.gov/geo/series/GSE23nnn/GSE23515/matrix/GSE23515_series_matrix.txt.gz",
+                series.file, mode = "wb")
+if (!file.exists(gpl.file))
+  download.file("https://ftp.ncbi.nlm.nih.gov/geo/platforms/GPL6nnn/GPL6480/soft/GPL6480_family.soft.gz",
+                gpl.file, mode = "wb")
+
+# Read as an ExpressionSet (newer GEOquery needs returnType for this)
+read_series <- function(...) {
+  if ("returnType" %in% names(formals(GEOquery::getGEO)))
+    GEOquery::getGEO(..., returnType = "ExpressionSet") else GEOquery::getGEO(...)
+}
+es  <- read_series(filename = series.file, getGPL = FALSE)
+gpl <- Table(GEOquery::getGEO(filename = gpl.file))
+
+#### Build the dose-response data for FDXR ####
+###############################################
+# FDXR (ferredoxin reductase) is a p53 target and one of the strongest,
+# best-replicated radiation-response genes in blood.
+gene  <- "FDXR"
+probe <- intersect(gpl$ID[gpl$GENE_SYMBOL == gene], featureNames(es))
+probe
+
+meta <- pData(es)
+rad <- data.frame(
+  donor   = sub("donor: ", "", meta$`donor:ch1`),
+  dose    = as.numeric(sub("Gy", "", meta$`radiation dose:ch1`)),
+  sex     = meta$`gender:ch1`,
+  smoking = meta$`smoking status:ch1`,
+  log2.expr = as.numeric(exprs(es)[probe[1], ]))
+# Model on the original (linear) intensity scale, in thousands of units,
+# so additive vs proportional error in part b means what it says
+rad$expr  <- 2^rad$log2.expr / 1000
+rad       <- rad[!is.na(rad$expr), ]
+rad.g     <- groupedData(expr ~ dose | donor, data = rad)   # nlme's grouped format
+
+table(points.per.donor = table(rad$donor))                   # 22 donors x 4 doses, 2 donors x 3
+aggregate(expr ~ dose, rad, function(v) round(c(mean = mean(v), sd = sd(v)), 2))
+
+#### The Emax model ####
+########################
+# expr = E0 + Emax * dose / (ED50 + dose)
+#   E0   = baseline expression (0 Gy)
+#   Emax = largest possible increase
+#   ED50 = dose giving half of Emax (fitted on the log scale, lED50, so it stays > 0)
+emax.fn <- function(dose, E0, Emax, lED50) E0 + Emax * dose / (exp(lED50) + dose)
+
+# Starting values from an ordinary nls fit that ignores donors
+start.fit <- nls(expr ~ emax.fn(dose, E0, Emax, lED50), data = rad,
+                 start = c(E0 = 1, Emax = 30, lED50 = log(0.5)))
+round(coef(start.fit), 3)
+
+#### Nonlinear mixed-effects model ####
+#######################################
+# Fixed effects: the population E0, Emax and ED50.
+# Random effects (BLUPs): how far each donor's Emax and ED50 sit from the
+# population values. A random E0 was also tried: its variance shrinks to ~0
+# (all donors start at the same baseline), so it is left out.
+nlme.fit <- nlme(expr ~ emax.fn(dose, E0, Emax, lED50), data = rad.g,
+                 fixed  = E0 + Emax + lED50 ~ 1,
+                 random = pdDiag(Emax + lED50 ~ 1),
+                 start  = coef(start.fit), method = "ML")
+# Does ED50 really need to differ between donors? Compare with Emax-only.
+nlme.emax.only <- update(nlme.fit, random = pdDiag(Emax ~ 1))
+anova(nlme.emax.only, nlme.fit)
+
+#### Population (fixed-effect) estimates ####
+pop <- intervals(nlme.fit, which = "fixed")$fixed
+pop.tab <- rbind(pop, ED50 = exp(pop["lED50", ]))         # back-transform ED50 to Gy
+round(pop.tab, 3)
+VarCorr(nlme.fit)                                         # between-donor SDs and residual SD
+
+#### Individual (BLUP) estimates for each donor ####
+blups <- ranef(nlme.fit)                     # each donor's deviation from the population
+round(head(blups), 3)                        # BLUPs for the first few donors
+indiv <- coef(nlme.fit)                      # population + BLUP = donor's own parameters
+indiv$ED50 <- exp(indiv$lED50)
+indiv <- cbind(donor = rownames(indiv),
+               rad[match(rownames(indiv), rad$donor), c("sex", "smoking")],
+               round(indiv[, c("Emax", "ED50")], 3))    # E0 is the same for everyone
+indiv[order(indiv$Emax), ]                   # sorted by size of response
+summary(indiv[, c("Emax", "ED50")])
+
+#### Plot: data, population curve and each donor's fitted curve ####
+dose.grid <- data.frame(dose = seq(0, 2, by = 0.01))
+pop.curve <- data.frame(dose = dose.grid$dose,
+                        expr = emax.fn(dose.grid$dose, fixef(nlme.fit)["E0"],
+                                       fixef(nlme.fit)["Emax"], fixef(nlme.fit)["lED50"]))
+ind.curve <- do.call(rbind, lapply(rownames(coef(nlme.fit)), function(d) {
+  p <- coef(nlme.fit)[d, ]
+  data.frame(dose = dose.grid$dose, donor = d,
+             expr = emax.fn(dose.grid$dose, p$E0, p$Emax, p$lED50))
+}))
+ggplot(rad, aes(dose, expr)) +
+  geom_line(data = ind.curve, aes(group = donor), colour = "steelblue", alpha = 0.35) +
+  geom_point(alpha = 0.6, size = 1.6) +
+  geom_line(data = pop.curve, colour = "red", linewidth = 1.3) +
+  geom_vline(xintercept = exp(fixef(nlme.fit)["lED50"]), linetype = 2, colour = "red") +
+  labs(x = "Radiation dose (Gy)", y = "FDXR expression (thousands, linear scale)",
+       title = "Emax nonlinear mixed model: FDXR response to radiation (GSE23515)",
+       subtitle = "Blue = each donor's fitted curve (BLUPs); red = population curve; dashed = ED50") +
+  theme_bw()
+
+```
+
+**What the code does.** It downloads GSE23515, pulls out FDXR for every sample, and fits an Emax nonlinear mixed-effects model with `nlme()`. It then extracts the population parameters and each donor's own (BLUP) parameters.
+
+**How it works.**
+
+- **Model:** expression = E0 + Emax × dose / (ED50 + dose).
+    - E0 = baseline (0 Gy).
+    - Emax = largest possible increase.
+    - ED50 = dose that gives half of Emax. It is fitted as log(ED50) so it stays positive.
+- **Scale:** values are converted from log2 back to the original (linear) intensity, in thousands. That way "additive" vs "proportional" error in part b means what it says.
+- **Starting values** come from an ordinary `nls()` fit that ignores donors. Nonlinear models need a sensible starting point.
+- **Random effects:** each donor gets its own Emax and ED50. A random E0 was tried, but its variance shrank to about 0 (every donor starts at the same baseline), so it was left out. A likelihood-ratio test supports letting ED50 vary by donor (χ²(1) = 14.6, p = 0.0001).
+- **Population vs individual:** `fixef()` / `intervals()` give the population values. `ranef()` gives the BLUPs (each donor's deviation), and `coef()` adds them together to give each donor's own curve.
+
+**Results (population estimates).**
+
+| Parameter | Estimate | 95% CI |
+|---|---|---|
+| E0 (baseline) | 1.16 | 0.91–1.40 |
+| Emax (max increase) | 47.9 | 42.3–53.5 |
+| ED50 | **1.24 Gy** | 1.06–1.46 Gy |
+
+Between-donor SD: Emax 12.8, log(ED50) 0.33. Donor Emax values range from 23 to 89, and ED50 from 0.72 to 2.43 Gy.
+
+**Interpretation.**
+
+- **Strong, saturating response:** FDXR rises about **26-fold** by 2 Gy. Half of the maximum response is reached at about **1.2 Gy**, and each extra Gy adds less than the one before.
+- **Emax is partly an extrapolation:** 2 Gy only reaches about 62% of Emax, so the plateau itself was never observed. That is why the Emax estimate has the widest CI.
+- **Donors differ mainly in how strongly they respond (Emax),** not in their baseline. One donor (FNs6) responds much more than the rest (Emax 89), and three male smokers respond the least. The BLUPs pull each donor toward the population curve, which matters when a donor has only 3 points.
+- The error structure used here (additive) is tested in part b.
+
+
+### Part b
+
+Fit the same model with an additive residual error structure and again with a proportional residual error structure, and use AIC to decide which fits the data better. Explain what the choice between additive and proportional error implies about how measurement noise scales with the size of the response.
+
+
+```{r Q4b, eval=TRUE, echo=TRUE, message=FALSE, warning=FALSE, class.source = "fold-show", fig.height=5.5, fig.width=9, results='show', cache=FALSE}
+
+#### Same Emax mixed model, two residual error structures ####
+##############################################################
+# Additive:     expr = f(dose) + e,            SD(e) = sigma             (constant)
+# Proportional: expr = f(dose) * (1 + e),      SD(e) = sigma * f(dose)   (grows with the response)
+# In nlme the proportional model is varPower(form = ~ fitted(.), fixed = 1):
+# the residual SD is sigma * |fitted value|^1.
+fit.add  <- update(nlme.fit, weights = NULL)
+fit.prop <- update(nlme.fit, weights = varPower(form = ~ fitted(.), fixed = 1))
+
+#### Compare with AIC (same fixed and random effects, so AIC is a fair comparison) ####
+err.tab <- data.frame(error  = c("Additive", "Proportional"),
+                      df     = sapply(list(fit.add, fit.prop), function(m) attr(logLik(m), "df")),
+                      AIC    = sapply(list(fit.add, fit.prop), AIC),
+                      logLik = sapply(list(fit.add, fit.prop), function(m) as.numeric(logLik(m))))
+err.tab$delta.AIC <- err.tab$AIC - min(err.tab$AIC)
+print(err.tab, digits = 4, row.names = FALSE)
+# Additive: one SD for all doses. Proportional: SD as a fraction (CV) of the fitted value.
+c(additive.SD = fit.add$sigma, proportional.CV = fit.prop$sigma)
+# Raw check: spread of the data at each dose (SD and CV)
+aggregate(expr ~ dose, rad, function(v) round(c(SD = sd(v), CV = sd(v) / mean(v)), 2))
+
+# Does the choice change the answers from part a?
+est <- function(m) {
+  f <- fixef(m)
+  c(E0 = f[["E0"]], Emax = f[["Emax"]], ED50 = exp(f[["lED50"]]),
+    SD.Emax = as.numeric(VarCorr(m)["Emax", "StdDev"]))
+}
+round(rbind(Additive = est(fit.add), Proportional = est(fit.prop)), 3)
+cor(coef(fit.add)$Emax, coef(fit.prop)$Emax)                 # donor Emax BLUP agreement
+
+#### Plot: how the residual spread grows with the response ####
+# Points: raw residuals (observed - fitted) from the proportional model.
+# Red band: the +/- 2 SD the additive model allows (same width everywhere).
+# Blue funnel: the +/- 2 SD the proportional model allows (widens with the fit).
+res.df <- data.frame(fitted = fitted(fit.prop), resid = residuals(fit.prop, type = "response"),
+                     dose = factor(rad.g$dose))
+fgrid  <- data.frame(fitted = seq(0, max(res.df$fitted), length.out = 200))
+ggplot(res.df, aes(fitted, resid)) +
+  geom_ribbon(data = fgrid, aes(x = fitted, ymin = -2 * fit.add$sigma, ymax = 2 * fit.add$sigma),
+              inherit.aes = FALSE, fill = "tomato", alpha = 0.2) +
+  geom_line(data = fgrid, aes(fitted,  2 * fit.prop$sigma * fitted), colour = "steelblue", linewidth = 1) +
+  geom_line(data = fgrid, aes(fitted, -2 * fit.prop$sigma * fitted), colour = "steelblue", linewidth = 1) +
+  geom_hline(yintercept = 0, colour = "gray50") +
+  geom_point(aes(shape = dose), size = 2) +
+  labs(x = "Fitted FDXR expression (thousands)", y = "Residual (observed - fitted)",
+       shape = "Dose (Gy)",
+       title = "Residual spread grows with the size of the response",
+       subtitle = sprintf("Red band = additive model (AIC %.1f); blue funnel = proportional model (AIC %.1f)",
+                          AIC(fit.add), AIC(fit.prop))) +
+  theme_bw()
+
+```
+
+**What the code does.** It refits the part a model twice: once with **additive** error and once with **proportional** error. It compares the two with AIC and plots how the residual spread changes with the size of the response.
+
+**How it works.**
+
+- **Additive:** observed = curve + noise, with the **same SD at every dose** (the `nlme` default).
+- **Proportional:** observed = curve × (1 + noise), so the **SD grows in step with the fitted value**. In `nlme` this is `weights = varPower(form = ~ fitted(.), fixed = 1)`, i.e. SD = σ × fitted value.
+- Both models have the same fixed and random effects and the same number of parameters (6), so AIC compares only the error structure.
+
+**Results.**
+
+| Error model | AIC | Residual error |
+|---|---|---|
+| Additive | 368.1 | SD = 0.70 at every dose |
+| **Proportional** | **328.9** | SD = **17%** of the fitted value |
+
+ΔAIC = 39 in favour of proportional. In the raw data, the SD grows 25-fold from 0 to 2 Gy (0.25 → 6.3), while the CV stays at about **21% at every dose**.
+
+| Estimate | Additive | Proportional |
+|---|---|---|
+| Emax | 47.9 | 41.6 (35.6–47.7) |
+| ED50 | 1.24 Gy | 1.02 Gy (0.84–1.25) |
+| Between-donor SD of Emax | 12.8 | 7.0 |
+
+**Interpretation.**
+
+- **Proportional error fits much better** (ΔAIC = 39; a difference above 10 is decisive).
+- **What it means:** measurement noise is a roughly **fixed percentage** of the signal (about 17–21%), not a fixed amount. A donor with 30,000 units varies by about ±5,000, while a donor with 1,000 varies by only about ±200. That is typical of microarray intensities and is why expression data are usually analysed on the log scale.
+- **The plot:** residuals fan out as the response grows. At 2 Gy they spill well outside the red constant-width band of the additive model but stay inside the blue proportional funnel.
+- **Why it matters:** the additive model gives the noisy high-dose points too much weight. It then "explains" that noise as donor differences. Under proportional error, the between-donor SD of Emax halves (12.8 → 7.0), and the donor variation in ED50 shrinks to about 0. Emax and ED50 also come out somewhat lower (41.6 and 1.02 Gy). **The proportional model is the one to use here.**
+
+
+
+
+
+
+
+
