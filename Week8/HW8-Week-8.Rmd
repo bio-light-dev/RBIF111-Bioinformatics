@@ -734,6 +734,13 @@ ggplot(q2b.res, aes(x = risk.diff.pp, y = analysis)) +
        x = "Risk difference (percentage points, 95% CI)", y = NULL) +
   theme_minimal()
 
+#### Close the repository connection ####
+#########################################
+# Questions 1 and 2 are the only ones that use the DuckDB repository. DuckDB
+# lets only one R process hold the file, so closing it here releases the lock;
+# otherwise running these chunks in the console blocks a later Knit.
+if (exists("con") && DBI::dbIsValid(con)) DBI::dbDisconnect(con, shutdown = TRUE)
+
 ```
 
 **Variables with real missingness.** The **admitting physician's specialty** is missing for **48%** of patients and **race** for 2.7% (recorded as "?" in the raw data). Only **35,393 of 69,970** patients have both.
